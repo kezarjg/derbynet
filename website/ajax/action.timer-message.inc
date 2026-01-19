@@ -149,12 +149,12 @@ if (have_permission(TIMER_MESSAGE_PERMISSION)) {
     } else {
       if (is_all_zeroes($results)) {
         // Stop racing and get a human to intervene
-        send_replay_REPLAY();
+        send_replay_REPLAY($results);
         set_racing_state(0);
         echo "\n  <success/>\n";
       } else {
         if (write_heat_results($results)) {
-          send_replay_REPLAY();
+          send_replay_REPLAY($results);
           write_raceinfo('timer_current', '');
           $current = get_running_round();
           advance_heat($current, 'next', /* show failure */ false);
