@@ -117,7 +117,8 @@ function sql_scoring_expression($finishtime, $finishplace) {
   if ($scoring == 0) {
     return "SUM($finish)/COUNT(*)";
   } else if ($scoring == 1) {
-    if ($dbtype == 'sqlite') {
+    if ($dbtype != 'access') {
+      // Standard SQL (SQLite, MySQL) supports CASE
       return"CASE COUNT(*)"
              ." WHEN 1 THEN MAX($finish)"
              ." ELSE (SUM($finish) - MAX($finish))/(COUNT(*) - 1)"

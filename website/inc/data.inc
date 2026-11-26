@@ -40,6 +40,9 @@ function db_compare_completed($expr) {
     return "datetime($expr)";
   } else if ($dbtype == 'access') {
     return "CDate($expr)";
+  } else {
+    // MySQL (and other standard SQL databases)
+    return "CAST($expr AS DATETIME)";
   }
 }
 
