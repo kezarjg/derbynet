@@ -172,7 +172,25 @@ venue-only settings such as photo directories or timer configuration.
   the `balloting` RaceInfo key. Votes cast in the seconds after closing but
   before the change syncs are accepted. That's an acceptable edge.
 
+## Databases
+
+- **Mirror (Swarm): MySQL.** The Swarm's web files live on a NAS share
+  (`/share/config/derbynet`), and SQLite didn't work there: network shares don't
+  give SQLite reliable file locking. MySQL keeps its data durable when the web
+  container moves. The mirror endpoint's table replace runs in one InnoDB
+  transaction.
+- **Venue: SQLite** on the venue machine's local disk, as DerbyNet normally
+  runs.
+- So the agent moves data **between two database types**. It should work in
+  terms of table rows (as the snapshot format does), not database files or SQL
+  dumps.
+
 ## Depends on
+
+- **The MySQL branch (`feature/mysql-schema`)**: the MySQL schema files plus
+  fixes to `db_compare_completed()` (results polling) and drop-worst-heat
+  scoring. It has **never been run end to end on MySQL**, so a full test (setup,
+  racers, schedule, results, standings, voting) is a prerequisite.
 
 - **A separate fix: permission checks on `query.ballot.results` and
   `query.award.list`.** Today neither checks permissions, so anyone who can
@@ -200,10 +218,12 @@ venue-only settings such as photo directories or timer configuration.
 - Voting happens only on the mirror. Votes come down **add/update only**, keyed
   on the voter identifier, so a mirror that comes back empty can't wipe the
   venue's votes. Deletions only flow from the venue to the mirror.
-- The mirror runs as **exactly one replica**, with its database on storage that
-  survives being moved to another node (or pinned to one node). Voters are
-  identified by their PHP session, and SQLite can't be shared between replicas.
-- The mirror can use SQLite. The MySQL branch isn't needed for this.
+- The mirror's DerbyNet runs as **exactly one replica**, because voters are
+  identified by their PHP session.
+- **PHP sessions on the mirror must survive the container moving** (stored in
+  MySQL, or in a session store that works on the share). Otherwise a reschedule
+  mid-event lets parents vote again under a new session. The method is left to
+  the builder.
 
 ## Left to the builder
 
