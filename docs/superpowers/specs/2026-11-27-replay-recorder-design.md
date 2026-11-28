@@ -1,7 +1,7 @@
 # Replay recorder on the venue PC — design
 
 Date: 2026-11-27
-Status: draft, awaiting approval
+Status: draft, awaiting approval (open questions resolved 2026-11-28)
 Related: `2026-11-27-venue-cloud-mirror-design.md` (the venue PC and the
 mirror), and a planned kiosk app for the onn streaming sticks, which depends on
 this design.
@@ -24,8 +24,8 @@ The camera exists for two things only:
   the finish, starting within a couple of seconds of the result.
 - Recording happens on the **venue PC** (which sits at the finish line), never
   on the displays. Displays only play finished clips.
-- Every clip is saved and labelled by round and heat. Clips reach the Swarm
-  mirror so families can rewatch from a racer's results.
+- Every clip is saved on the venue PC, labelled by round and heat, so the
+  archive can be shared with families after the event.
 - Works with a 120 fps USB camera (the planned hardware), the existing C920 (for
   development), and an RTSP/IP camera (fallback, upstream issue #303).
 - **Optional and additive:** the existing browser replay (`replay.php` with
@@ -34,6 +34,9 @@ The camera exists for two things only:
 
 ## Non-goals
 
+- Clips on the Swarm mirror (decided 2026-11-28: keep them off for now). The
+  archive is shared after the event instead, for example as a shared folder
+  link.
 - A live camera feed on displays between heats.
 - More than one camera at a time.
 - Editing or trimming clips by hand.
@@ -42,7 +45,6 @@ The camera exists for two things only:
 
 - A recorder problem delays results or holds up racing. Replay is a nice-to-have,
   and a missing replay is better than a stuck heat.
-- Clip uploads to the mirror slow down results reaching parents.
 - Displays start buffering or decoding a live stream again.
 
 ## Hardware (decided)
@@ -161,27 +163,37 @@ it.
   `compressed-chunk-buffer` branches aren't prerequisites. The recorder copies
   `camera-ctl`'s conventions for its own control script.
 
-### Displays
+### Displays (decided: keep today's replay.php behaviour)
 
-- A replay display plays the MP4 in a standard `<video>` element with
-  `playbackRate` set to the configured rate, `showings` times, and then goes
-  back to its previous screen. Slow motion is done at playback, so one file
-  serves every display and the archive.
-- In the browser this is a new mode of `replay.php` (or a small new page),
-  selected through the existing kiosk assignment. The planned onn kiosk app can
-  later play the same clips natively. That belongs to the app's own design.
+Today `replay.php` wraps a normal kiosk page in an iframe (`#interior`, carrying
+the kiosk's `address`), so the coordinator still assigns what that screen shows.
+On a replay it lays the replay full-screen over the kiosk page, posts
+`replay-started` to the interior page, then hides the replay and posts
+`replay-ended`. **This stays exactly as it is.** Only the recording is
+replaced:
+
+- In clip mode, `replay.php` neither opens a camera stream nor keeps a frame
+  buffer. On `PLAY_CLIP` it shows a full-window `<video>` over the interior
+  kiosk page, plays the MP4 `showings` times at `playbackRate` = the configured
+  rate, then hides it. The same `replay-started` / `replay-ended` messages go
+  to the interior page.
+- Displays that should show replays open `replay.php` (with their kiosk
+  `address`) instead of `kiosk.php`. Others use `kiosk.php` as usual.
+- Slow motion is done at playback, so one file serves every display and the
+  archive.
+- The planned onn kiosk app opens `replay.php` like a browser would. Native
+  clip playback is the app's own design decision.
 - Because 120 fps footage is slowed at playback, quarter speed shows about 30
   frames per second on screen. That's smooth.
 
-### Archive and mirror
+### Archive
 
-- Clips stay in `video-directory` on the venue PC, labelled by round and heat.
-- The mirror agent (see the mirror design) uploads clips to the Swarm **in the
-  background at low priority**, after all table and photo pushes for that
-  cycle, so they never delay results. If the uplink is weak, uploads catch up
-  later, even after the event.
-- On the mirror, a racer's results link each heat to its clip. Clips are about
-  a few MB each, a few hundred MB for a whole race.
+- Clips stay in `video-directory` on the venue PC, labelled by round and heat
+  (and recorded in the clip table). They're a few MB each, a few hundred MB for
+  a whole race.
+- After the event, the archive is shared with families outside DerbyNet (for
+  example as a shared folder link). Putting clips on the mirror is deferred. If
+  that's done later, it needs a privacy decision (a family code, or public).
 
 ## Calls made by Claude (not discussed with the user)
 
@@ -191,8 +203,6 @@ it.
   This keeps the venue PC's load low at 120 fps.
 - A new `PLAY_CLIP` command rather than changing `REPLAY`, so existing browser
   replay is untouched.
-- Clips go to the mirror through the mirror agent rather than through a second
-  uploader.
 
 ## Left to the builder
 
