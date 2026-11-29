@@ -63,9 +63,14 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
   - Claude's machine (`devbox`) is on kezarnet, the user's Tailscale network.
     kezarnet runs on a self-hosted Headscale server at `headscale.kezarnet.com`
     and spans the user's home and the scout barn.
-  - **The AR750 is already a node on kezarnet** (`ar750-travel`, 100.64.0.1).
+  - **The user owns two GL-AR750s. Don't confuse them.** Identify each one by
+    the MAC address on its bottom label, never by its tailnet name alone.
+    Record which MAC is the venue router here once known, and give that
+    router's hostname and tailnet node a distinct name (proposed:
+    `ar750-derby`), plus a physical label.
+  - **One of the AR750s is already a node on kezarnet** (`ar750-travel`, 100.64.0.1).
     It was last seen about 196 days before 2026-11-29, so Tailscale has run on
-    it before. Plan: power it on and check that it rejoins. If its node key has
+    it before. Plan: power on the venue unit and check whether it is that node (compare MACs). If its node key has
     expired, re-authorise it on Headscale. Then Claude reaches it over SSH at
     its tailnet address from anywhere, at home or at the venue. Use key login
     with `devbox`'s key, and keep password login as a fallback.
