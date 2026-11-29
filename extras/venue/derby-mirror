@@ -1,0 +1,340 @@
+#!/usr/bin/env php
+<?php
+// derby-mirror: the venue PC's sync agent for the public read-only mirror.
+//
+//   derby-mirror                 loop forever (the systemd service)
+//   derby-mirror --once          one round; exit 0 on success
+//   derby-mirror --status        print the result of the last round
+//   derby-mirror --force-all     with --once or the loop: forget what the
+//                                mirror has acknowledged and resend everything
+//   derby-mirror --config FILE   default /etc/derby-mirror.conf
+//
+// Each round is: push changed tables, (later) pull votes, (later) send photos.
+// This agent only ever READS venue data; the venue stays the authority.
+//
+// Config (INI): mirror_url, token, public_url, venue_config_dir (default
+// /var/www/html/derbynet/local), state_dir (default /var/lib/derby-mirror),
+// website_dir (default /var/www/html/derbynet; where inc/mirror-constants.inc
+// lives, the one list of mirrored tables and RaceInfo keys).
+
+const DEFAULT_CONFIG = '/etc/derby-mirror.conf';
+const SYNC_INTERVAL = 2;      // seconds between rounds
+const MAX_BACKOFF = 30;       // seconds; failures back off 2, 4, 8, ... up to this
+const HTTP_TIMEOUT = 60;      // seconds
+const RELEASE_KEY = 'mirror-release-results';
+
+// ---------------------------------------------------------------- config ---
+
+function load_config($file) {
+  $ini = @parse_ini_file($file);
+  if ($ini === false) {
+    throw new RuntimeException("Can't read config file $file");
+  }
+  $config = $ini + array(
+    'venue_config_dir' => '/var/www/html/derbynet/local',
+    'state_dir' => '/var/lib/derby-mirror',
+    'website_dir' => '/var/www/html/derbynet',
+    'public_url' => '',
+  );
+  foreach (array('mirror_url', 'token') as $required) {
+    if (empty($config[$required])) {
+      throw new RuntimeException("Config file $file lacks $required");
+    }
+  }
+  $config['mirror_url'] = rtrim($config['mirror_url'], '/');
+  return $config;
+}
+
+function load_allowlists($config) {
+  require_once($config['website_dir'].'/inc/mirror-constants.inc');
+}
+
+function open_venue_db($config) {
+  // config-database.inc assigns $db; include it inside a function so the
+  // variable stays local.
+  include($config['venue_config_dir'].'/config-database.inc');
+  if (!isset($db) || !($db instanceof PDO)) {
+    throw new RuntimeException("{$config['venue_config_dir']}/config-database.inc did not provide \$db");
+  }
+  $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+  return $db;
+}
+
+// ----------------------------------------------------------------- state ---
+
+function state_path($config, $name) {
+  return $config['state_dir'].'/'.$name;
+}
+
+function read_json_file($path) {
+  $text = @file_get_contents($path);
+  $value = $text === false ? null : json_decode($text, true);
+  return is_array($value) ? $value : array();
+}
+
+function write_json_file($path, $value) {
+  $dir = dirname($path);
+  if (!is_dir($dir) && !@mkdir($dir, 0755, true)) {
+    throw new RuntimeException("Can't create $dir");
+  }
+  $tmp = $path.'.tmp';
+  if (file_put_contents($tmp, json_encode($value, JSON_PRETTY_PRINT)."\n") === false
+      || !rename($tmp, $path)) {
+    throw new RuntimeException("Can't write $path");
+  }
+}
+
+function read_signatures($config) {
+  return read_json_file(state_path($config, 'signatures.json'));
+}
+
+function write_signatures($config, $signatures) {
+  write_json_file(state_path($config, 'signatures.json'), $signatures);
+}
+
+function write_status($config, $ok, $tables_sent, $error) {
+  write_json_file(state_path($config, 'status.json'),
+                  array('ok' => $ok,
+                        'time' => date('c'),
+                        'tables_sent' => $tables_sent,
+                        'error' => $error));
+}
+
+// ------------------------------------------------------------ venue data ---
+
+function read_raceinfo_value(PDO $db, $key) {
+  $stmt = $db->prepare('SELECT itemvalue FROM RaceInfo WHERE itemkey = :key');
+  $stmt->execute(array(':key' => $key));
+  $value = $stmt->fetchColumn();
+  return $value === false ? null : $value;
+}
+
+function results_released(PDO $db) {
+  // Same truthiness as DerbyNet's read_raceinfo_boolean
+  return read_raceinfo_value($db, RELEASE_KEY) ? true : false;
+}
+
+function table_columns(PDO $db, $table) {
+  $rs = $db->query("SELECT * FROM $table LIMIT 0");
+  $columns = array();
+  for ($i = 0; $i < $rs->columnCount(); ++$i) {
+    $meta = $rs->getColumnMeta($i);
+    $columns[] = $meta['name'];
+  }
+  return $columns;
+}
+
+// The rows exactly as they will be sent: Awards.racerid is 0 unless results
+// are released.  Returns array(columns, rows).
+function read_table(PDO $db, $table, $released) {
+  $columns = table_columns($db, $table);
+  $order = implode(', ', range(1, count($columns)));
+  $rows = $db->query("SELECT * FROM $table ORDER BY $order")->fetchAll(PDO::FETCH_NUM);
+  if ($table == 'Awards' && !$released) {
+    $pos = array_search('racerid', array_map('strtolower', $columns));
+    if ($pos !== false) {
+      foreach ($rows as &$row) {
+        $row[$pos] = 0;
+      }
+      unset($row);
+    }
+  }
+  return array($columns, $rows);
+}
+
+// Row count, max of the first column, and md5 of the rows as JSON.  $released
+// defaults to true (rows unaltered); the sync round passes the real value so
+// the signature matches what's sent.
+function table_signature(PDO $db, $table, $released = true) {
+  list($columns, $rows) = read_table($db, $table, $released);
+  $max = null;
+  foreach ($rows as $row) {
+    if ($max === null || $row[0] > $max) {
+      $max = $row[0];
+    }
+  }
+  return count($rows).':'.$max.':'.md5(json_encode($rows));
+}
+
+function raceinfo_to_send(PDO $db) {
+  $values = array();
+  foreach (MIRROR_RACEINFO_KEYS as $key) {
+    $value = read_raceinfo_value($db, $key);
+    if ($value !== null) {
+      $values[$key] = $value;
+    }
+  }
+  return $values;
+}
+
+function photo_dirs(PDO $db) {
+  return array('racers' => (string) read_raceinfo_value($db, 'photo-directory'),
+               'cars' => (string) read_raceinfo_value($db, 'car-photo-directory'));
+}
+
+// $changed: names of tables to include.  $released: defaults to the venue's
+// current release switch.
+function build_payload(PDO $db, array $changed, $released = null) {
+  if ($released === null) {
+    $released = results_released($db);
+  }
+  $tables = array();
+  foreach ($changed as $table) {
+    list($columns, $rows) = read_table($db, $table, $released);
+    $tables[] = array('table' => $table, 'columns' => $columns, 'rows' => $rows);
+  }
+  return array('tables' => $tables,
+               'raceinfo' => raceinfo_to_send($db),
+               'photo_dirs' => photo_dirs($db));
+}
+
+// ------------------------------------------------------------------ http ---
+
+// POST an action to the mirror; returns the decoded JSON response.
+function mirror_post($config, $action, $fields) {
+  $body = http_build_query(array('action' => $action) + $fields);
+  $context = stream_context_create(array('http' => array(
+    'method' => 'POST',
+    'header' => "Content-Type: application/x-www-form-urlencoded\r\n"
+               ."X-Derby-Mirror-Token: {$config['token']}\r\n",
+    'content' => $body,
+    'timeout' => HTTP_TIMEOUT,
+    'ignore_errors' => true)));
+  $text = @file_get_contents($config['mirror_url'].'/action.php', false, $context);
+  if ($text === false) {
+    throw new RuntimeException("Can't reach {$config['mirror_url']}");
+  }
+  $response = json_decode($text, true);
+  if (!is_array($response)) {
+    throw new RuntimeException("$action: mirror sent a response that isn't JSON");
+  }
+  $summary = isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
+  if ($summary != 'success') {
+    $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
+    throw new RuntimeException("$action: mirror answered $summary ($code)");
+  }
+  return $response;
+}
+
+// ----------------------------------------------------------------- round ---
+
+// Push tables whose signature differs from the last acknowledged one.  Returns
+// the names of the tables sent.
+function push_changed_tables($config, PDO $db) {
+  $released = results_released($db);
+  $acked = read_signatures($config);
+
+  $current = array();
+  foreach (MIRROR_TABLES as $table) {
+    $current[$table] = table_signature($db, $table, $released);
+  }
+  $current['_raceinfo'] = md5(json_encode(array(raceinfo_to_send($db), photo_dirs($db))));
+
+  $changed = array();
+  foreach (MIRROR_TABLES as $table) {
+    if (!isset($acked[$table]) || $acked[$table] !== $current[$table]) {
+      $changed[] = $table;
+    }
+  }
+  $raceinfo_changed = !isset($acked['_raceinfo']) || $acked['_raceinfo'] !== $current['_raceinfo'];
+  if (count($changed) == 0 && !$raceinfo_changed) {
+    return array();
+  }
+
+  mirror_post($config, 'mirror.put',
+              array('payload' => json_encode(build_payload($db, $changed, $released))));
+  // Only now does the mirror have these; remember them.
+  write_signatures($config, $current);
+  return $changed;
+}
+
+function sync_round($config, $force_all) {
+  if ($force_all) {
+    write_signatures($config, array());
+  }
+  $db = open_venue_db($config);
+  $sent = push_changed_tables($config, $db);
+  // Later: pull votes from the mirror, then send photos.
+  return $sent;
+}
+
+function run_once($config, $force_all) {
+  try {
+    $sent = sync_round($config, $force_all);
+    write_status($config, true, $sent, '');
+    return true;
+  } catch (Exception $e) {
+    fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
+    try {
+      write_status($config, false, array(), $e->getMessage());
+    } catch (Exception $e2) {
+      fwrite(STDERR, 'derby-mirror: '.$e2->getMessage()."\n");
+    }
+    return false;
+  }
+}
+
+function run_loop($config, $force_all) {
+  $delay = SYNC_INTERVAL;
+  while (true) {
+    if (run_once($config, $force_all)) {
+      $delay = SYNC_INTERVAL;
+    } else {
+      $delay = min($delay * 2, MAX_BACKOFF);
+    }
+    $force_all = false;
+    sleep($delay);
+  }
+}
+
+function print_status($config) {
+  $status = read_json_file(state_path($config, 'status.json'));
+  if (!$status) {
+    fwrite(STDERR, "derby-mirror: no round has run yet\n");
+    return 1;
+  }
+  echo json_encode($status, JSON_PRETTY_PRINT), "\n";
+  return 0;
+}
+
+// ------------------------------------------------------------------ main ---
+
+function main($argv) {
+  $config_file = DEFAULT_CONFIG;
+  $once = $status = $force_all = false;
+  for ($i = 1; $i < count($argv); ++$i) {
+    switch ($argv[$i]) {
+      case '--once': $once = true; break;
+      case '--status': $status = true; break;
+      case '--force-all': $force_all = true; break;
+      case '--config':
+        if (++$i >= count($argv)) {
+          fwrite(STDERR, "--config needs a file\n");
+          return 2;
+        }
+        $config_file = $argv[$i];
+        break;
+      default:
+        fwrite(STDERR, "Usage: derby-mirror [--once] [--status] [--force-all] [--config FILE]\n");
+        return 2;
+    }
+  }
+
+  try {
+    $config = load_config($config_file);
+    load_allowlists($config);
+  } catch (Exception $e) {
+    fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
+    return 1;
+  }
+
+  if ($status) {
+    return print_status($config);
+  } else if ($once) {
+    return run_once($config, $force_all) ? 0 : 1;
+  } else {
+    run_loop($config, $force_all);  // never returns
+  }
+}
+
+exit(main($argv));
