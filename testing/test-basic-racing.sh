@@ -162,6 +162,8 @@ run_heat 5 3  435:3.8841 425:2.8243 415:2.7381 445:3.9018
 run_heat 5 4  445:2.7886 435:3.5121 425:3.8979 415:2.0171  x
 
 # We changed class 2 (White's Wolves) to have 4 trophies, not the default 3
+# (award.list requires an awards role; the timer doesn't have one)
+user_login_coordinator
 curl_getj "action.php?query=award.list" | \
     jq -e '.["speed-awards"] | map(select(.classid == 2)) | length == 4' > /dev/null || test_fails
 curl_getj "action.php?query=award.list" | \

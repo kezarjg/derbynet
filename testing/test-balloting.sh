@@ -6,6 +6,15 @@ source `dirname $0`/common.sh
 
 user_login_coordinator
 
+# Vote tallies need judging permission, so read them in a separate RaceCrew
+# session; the voters' own (anonymous) session is left untouched.
+JUDGE_COOKIES="`dirname $0`/judge-cookies.curl"
+function ballot_results() {
+    ( COOKIES_CURL="$JUDGE_COOKIES"
+      user_login_crew 2>/dev/null
+      curl_getj "action.php?query=ballot.results" )
+}
+
 
 RESET_SOURCE=balloting `dirname $0`/reset-database.sh "$BASE_URL"
 `dirname $0`/import-roster.sh "$BASE_URL"
@@ -46,24 +55,24 @@ rm $COOKIES_CURL
 
 curl_postj action.php "action=vote.cast&awardid=3&votes=[19,37]" | check_jsuccess
 
-curl_getj "action.php?query=ballot.results" | \
+ballot_results | \
     jq '.awards | .[].candidates | .[] | select(.score == 2).firstname' | \
     expect_eq '"Ian"'
 
-curl_getj "action.php?query=ballot.results" | \
+ballot_results | \
     jq '.awards | any( .candidates |  any( .carnumber == 136 ))' | \
     expect_eq false  # racer 36 (vote rejected)
 
-curl_getj "action.php?query=ballot.results" | \
+ballot_results | \
     jq '.awards | any( .candidates |  any( .carnumber == 242 ))' | \
     expect_eq false  # racer 42 (vote overwritten)
 
 curl_postj action.php "action=vote.cast&awardid=3&votes=[36]" | check_jsuccess
-curl_getj "action.php?query=ballot.results" | \
+ballot_results | \
     jq '.awards | any( .candidates |  any( .carnumber == 136 ))' | \
     expect_eq true
 
 curl_postj action.php "action=vote.cast&awardid=3&votes=[42]" | check_jsuccess
-curl_getj "action.php?query=ballot.results" | \
+ballot_results | \
     jq '.awards | any( .candidates |  any( .carnumber == 242 ))' | \
     expect_eq true
