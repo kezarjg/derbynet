@@ -39,6 +39,8 @@ function vote_tabulations() {
                                             'Votes.awardid = Awards.awardid',
                                             'RegistrationInfo',
                                             'Votes.racerid = RegistrationInfo.racerid')
+                       .' WHERE Votes.awardid IN (SELECT awardid FROM BallotAwards'
+                       .'                         WHERE ballotid = '.BALLOTID.')'
                        .' GROUP BY Votes.awardid, Votes.racerid'
                        .' ORDER BY Awards.sort, Awards.awardid, COUNT(*) DESC');
   $stmt->execute();

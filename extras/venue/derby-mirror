@@ -7,10 +7,16 @@
 //   derby-mirror --status        print the result of the last round
 //   derby-mirror --force-all     with --once or the loop: forget what the
 //                                mirror has acknowledged and resend everything
+//   derby-mirror --clear-votes   delete all votes on the mirror, then at the
+//                                venue (nothing at the venue if the mirror
+//                                refuses), and exit
 //   derby-mirror --config FILE   default /etc/derby-mirror.conf
 //
-// Each round is: push changed tables, (later) pull votes, (later) send photos.
-// This agent only ever READS venue data; the venue stays the authority.
+// Each round is: push changed tables, pull votes, (later) send photos.  The
+// venue stays the authority: the only things the agent writes there are the
+// votes parents cast on the mirror and RaceInfo mirror-public-url (from the
+// config's public_url, so the venue's vote page can point parents at the
+// mirror).
 //
 // Config (INI): mirror_url, token, public_url, venue_config_dir (default
 // /var/www/html/derbynet/local), state_dir (default /var/lib/derby-mirror),
@@ -22,6 +28,9 @@ const SYNC_INTERVAL = 2;      // seconds between rounds
 const MAX_BACKOFF = 30;       // seconds; failures back off 2, 4, 8, ... up to this
 const HTTP_TIMEOUT = 60;      // seconds
 const RELEASE_KEY = 'mirror-release-results';
+const PUBLIC_URL_KEY = 'mirror-public-url';
+const BALLOTID = 1;           // the only ballot DerbyNet supports (inc/voterid.inc)
+const DB_BUSY_SECONDS = 10;   // DerbyNet's web server writes the same database
 
 // ---------------------------------------------------------------- config ---
 
@@ -57,6 +66,10 @@ function open_venue_db($config) {
     throw new RuntimeException("{$config['venue_config_dir']}/config-database.inc did not provide \$db");
   }
   $db->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+  if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) == 'sqlite') {
+    // Wait out a brief lock held by the web server instead of failing the round.
+    $db->exec('PRAGMA busy_timeout = '.(DB_BUSY_SECONDS * 1000));
+  }
   return $db;
 }
 
@@ -200,6 +213,30 @@ function build_payload(PDO $db, array $changed, $released = null) {
 
 // ------------------------------------------------------------------ http ---
 
+// GET a query from the mirror (with the token); returns the decoded JSON.
+function mirror_get($config, $query) {
+  $context = stream_context_create(array('http' => array(
+    'method' => 'GET',
+    'header' => "X-Derby-Mirror-Token: {$config['token']}\r\n",
+    'timeout' => HTTP_TIMEOUT,
+    'ignore_errors' => true)));
+  $text = @file_get_contents($config['mirror_url'].'/action.php?query='.urlencode($query),
+                             false, $context);
+  if ($text === false) {
+    throw new RuntimeException("Can't reach {$config['mirror_url']}");
+  }
+  $response = json_decode($text, true);
+  if (!is_array($response)) {
+    throw new RuntimeException("$query: mirror sent a response that isn't JSON");
+  }
+  if (isset($response['outcome']) && (!isset($response['outcome']['summary'])
+                                      || $response['outcome']['summary'] != 'success')) {
+    $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
+    throw new RuntimeException("$query: mirror answered $code");
+  }
+  return $response;
+}
+
 // POST an action to the mirror; returns the decoded JSON response.
 function mirror_post($config, $action, $fields) {
   $body = http_build_query(array('action' => $action) + $fields);
@@ -258,13 +295,119 @@ function push_changed_tables($config, PDO $db) {
   return $changed;
 }
 
+// Bring the votes cast on the mirror back to the venue.  Voters are matched on
+// their session identifier (voterids differ between the two databases).  For
+// each (voter, award) the mirror has votes for, the venue's votes are replaced
+// by the mirror's set; a venue vote the mirror doesn't have is never deleted.
+// All the venue writes happen in one transaction.
+function pull_votes($config, PDO $db) {
+  $response = mirror_get($config, 'mirror.votes');
+  if (!isset($response['voters']) || !is_array($response['voters'])
+      || !isset($response['votes']) || !is_array($response['votes'])) {
+    throw new RuntimeException('mirror.votes: unexpected response');
+  }
+
+  // identifier => awardid => [racerid, ...]
+  $wanted = array();
+  foreach ($response['votes'] as $vote) {
+    $wanted[(string) $vote['identifier']][(int) $vote['awardid']][] = (int) $vote['racerid'];
+  }
+
+  $db->beginTransaction();
+  try {
+    $find_voter = $db->prepare('SELECT voterid FROM Voters WHERE identifier = :identifier');
+    $add_voter = $db->prepare('INSERT INTO Voters(ballotid, identifier, when_cast, ip_addr)'
+                              .' VALUES(:ballotid, :identifier, :when_cast, :ip_addr)');
+    $find_votes = $db->prepare('SELECT racerid FROM Votes'
+                               .' WHERE voterid = :voterid AND awardid = :awardid');
+    $delete_votes = $db->prepare('DELETE FROM Votes'
+                                 .' WHERE voterid = :voterid AND awardid = :awardid');
+    $add_vote = $db->prepare('INSERT INTO Votes(awardid, racerid, voterid)'
+                             .' VALUES(:awardid, :racerid, :voterid)');
+
+    foreach ($response['voters'] as $voter) {
+      $identifier = (string) $voter['identifier'];
+      $find_voter->execute(array(':identifier' => $identifier));
+      $voterid = $find_voter->fetchColumn();
+      if ($voterid === false) {
+        $add_voter->execute(array(':ballotid' => BALLOTID,
+                                  ':identifier' => $identifier,
+                                  ':when_cast' => $voter['when_cast'],
+                                  ':ip_addr' => 'mirror'));
+        $voterid = $db->lastInsertId();
+      }
+      if (!isset($wanted[$identifier])) {
+        continue;
+      }
+      foreach ($wanted[$identifier] as $awardid => $racerids) {
+        $find_votes->execute(array(':voterid' => $voterid, ':awardid' => $awardid));
+        $have = array_map('intval', $find_votes->fetchAll(PDO::FETCH_COLUMN));
+        $want = $racerids;
+        sort($have);
+        sort($want);
+        if ($have === $want) {
+          continue;
+        }
+        $delete_votes->execute(array(':voterid' => $voterid, ':awardid' => $awardid));
+        foreach ($racerids as $racerid) {
+          $add_vote->execute(array(':awardid' => $awardid, ':racerid' => $racerid,
+                                   ':voterid' => $voterid));
+        }
+      }
+    }
+
+    if ($config['public_url'] !== '') {
+      write_public_url($db, rtrim($config['public_url'], '/'));
+    }
+    $db->commit();
+  } catch (Throwable $e) {
+    if ($db->inTransaction()) {
+      $db->rollBack();
+    }
+    throw $e;
+  }
+}
+
+function write_public_url(PDO $db, $url) {
+  $current = read_raceinfo_value($db, PUBLIC_URL_KEY);
+  if ($current === $url) {
+    return;
+  }
+  if ($current === null) {
+    $stmt = $db->prepare('INSERT INTO RaceInfo(itemkey, itemvalue) VALUES(:key, :value)');
+  } else {
+    $stmt = $db->prepare('UPDATE RaceInfo SET itemvalue = :value WHERE itemkey = :key');
+  }
+  $stmt->execute(array(':key' => PUBLIC_URL_KEY, ':value' => $url));
+}
+
+// Mirror first; the venue is only touched once the mirror has said it's done.
+function clear_votes($config) {
+  mirror_post($config, 'mirror.clear-votes', array());
+  $db = open_venue_db($config);
+  $db->beginTransaction();
+  try {
+    $db->exec('DELETE FROM Votes');
+    $db->exec('DELETE FROM Voters');
+    $db->commit();
+  } catch (Throwable $e) {
+    if ($db->inTransaction()) {
+      $db->rollBack();
+    }
+    throw $e;
+  }
+}
+
 function sync_round($config, $force_all) {
   if ($force_all) {
     write_signatures($config, array());
   }
   $db = open_venue_db($config);
   $sent = push_changed_tables($config, $db);
-  // Later: pull votes from the mirror, then send photos.
+  // The push is acknowledged and remembered by now; a failure here fails the
+  // round (and backs off) without undoing that.
+  pull_votes($config, $db);
+  // Later: send photos.
   return $sent;
 }
 
@@ -315,12 +458,13 @@ function print_status($config) {
 
 function main($argv) {
   $config_file = DEFAULT_CONFIG;
-  $once = $status = $force_all = false;
+  $once = $status = $force_all = $clear = false;
   for ($i = 1; $i < count($argv); ++$i) {
     switch ($argv[$i]) {
       case '--once': $once = true; break;
       case '--status': $status = true; break;
       case '--force-all': $force_all = true; break;
+      case '--clear-votes': $clear = true; break;
       case '--config':
         if (++$i >= count($argv)) {
           fwrite(STDERR, "--config needs a file\n");
@@ -329,7 +473,7 @@ function main($argv) {
         $config_file = $argv[$i];
         break;
       default:
-        fwrite(STDERR, "Usage: derby-mirror [--once] [--status] [--force-all] [--config FILE]\n");
+        fwrite(STDERR, "Usage: derby-mirror [--once] [--status] [--force-all] [--clear-votes] [--config FILE]\n");
         return 2;
     }
   }
@@ -344,6 +488,14 @@ function main($argv) {
 
   if ($status) {
     return print_status($config);
+  } else if ($clear) {
+    try {
+      clear_votes($config);
+      return 0;
+    } catch (Throwable $e) {
+      fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
+      return 1;
+    }
   } else if ($once) {
     return run_once($config, $force_all) ? 0 : 1;
   } else {

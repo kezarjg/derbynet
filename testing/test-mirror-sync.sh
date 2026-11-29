@@ -1,7 +1,7 @@
 #! /bin/bash
 
-# The venue sync agent (extras/venue/derby-mirror), part 1: pushing changed
-# tables to the mirror.
+# The venue sync agent (extras/venue/derby-mirror): pushing changed tables to
+# the mirror, and pulling votes back.
 #
 # Run with: mirror-pair.sh start && test-mirror-sync.sh; mirror-pair.sh stop
 
@@ -108,5 +108,98 @@ agent --once --force-all || test_fails "force-all failed"
 curl_postj action.php "action=settings.write&mirror-release-results-checkbox=1" | check_jsuccess
 agent --once || test_fails "unrelease --once failed"
 [ "`mirror_db 'SELECT racerid FROM Awards'`" = 0 ] || test_fails "unrelease did not blank Awards.racerid"
+
+# --- Votes come back from the mirror ---
+venue_db() { sqlite3 -cmd '.timeout 5' "$T/venue/derbynet.sqlite3" "$1"; }
+VOTER_JAR=$AGENT_DIR/voter.cookies
+rm -f "$VOTER_JAR"
+mirror_vote() {  # $1 = awardid, $2 = JSON list of racerids
+    curl -s -b "$VOTER_JAR" -c "$VOTER_JAR" --data-urlencode "action=vote.cast" \
+         --data-urlencode "awardid=$1" --data-urlencode "votes=$2" "$MIRROR_URL/action.php"
+}
+curl_postj action.php "action=award.edit&awardid=1&ballot_depth=1" | check_jsuccess
+curl_postj action.php "action=ballot.open&state=open" | check_jsuccess
+agent --once || test_fails "ballot --once failed"
+[ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'balloting'"`" = open ] \
+    || test_fails "balloting did not reach the mirror"
+[ "`mirror_db 'SELECT COUNT(*) FROM BallotAwards'`" = 1 ] || test_fails "BallotAwards did not reach the mirror"
+
+# Query needs the token
+curl -s "$MIRROR_URL/action.php?query=mirror.votes" | check_jfailure
+curl -s -H "X-Derby-Mirror-Token: wrong" "$MIRROR_URL/action.php?query=mirror.votes" | check_jfailure
+
+mirror_vote 1 '[3]' | check_jsuccess
+agent --once || test_fails "vote pull --once failed"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue should have 1 vote"
+[ "`venue_db 'SELECT racerid FROM Votes'`" = 3 ] || test_fails "venue vote should be for racer 3"
+[ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 1 ] || test_fails "venue should have 1 voter"
+[ "`venue_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'mirror-public-url'"`" = "$MIRROR_URL" ] \
+    || test_fails "mirror-public-url not written to the venue"
+
+# A second round changes nothing (no duplicate voters or votes)
+agent --once || test_fails "idle vote --once failed"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "repeat pull duplicated votes"
+[ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 1 ] || test_fails "repeat pull duplicated voters"
+
+# The same voter changes their mind: the venue has only the new choice
+mirror_vote 1 '[5]' | check_jsuccess
+agent --once || test_fails "re-vote --once failed"
+[ "`venue_db 'SELECT group_concat(racerid) FROM Votes'`" = 5 ] \
+    || test_fails "venue votes after re-vote: `venue_db 'SELECT group_concat(racerid) FROM Votes'`"
+[ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 1 ] || test_fails "re-vote duplicated the voter"
+
+# The mirror database is lost and re-created empty: the venue keeps its votes
+# and everything is re-pushed
+pgrep -f "^php .*-S 127.0.0.1:8772 " | xargs -r kill
+sleep 0.5
+rm -f "$MIRROR_DB"
+(cd "$HERE/../website" && DERBYNET_CONFIG_DIR="$T/mirror" \
+    nohup php -d auto_prepend_file="$HERE/mirror-env.php" -S 127.0.0.1:8772 -t "$HERE/../website" >"$T/mirror.log" 2>&1 &)
+for i in $(seq 50); do curl -s -o /dev/null "$MIRROR_URL/" && break; sleep 0.1; done
+agent --once --force-all || test_fails "force-all after mirror loss failed"
+[ "`mirror_db 'SELECT COUNT(*) FROM RegistrationInfo'`" -gt 0 ] || test_fails "mirror not repopulated"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue lost votes when the mirror was reset"
+[ "`venue_db 'SELECT racerid FROM Votes'`" = 5 ] || test_fails "venue vote changed when the mirror was reset"
+
+# Venue votes for an award that isn't on the ballot aren't counted
+JUDGE_COOKIES=$AGENT_DIR/judge.cookies
+ballot_results() {
+    ( COOKIES_CURL="$JUDGE_COOKIES"
+      user_login_crew 2>/dev/null
+      curl_getj "action.php?query=ballot.results" )
+}
+venue_db "INSERT INTO Voters(ballotid, identifier) VALUES(1, 'stray-voter');
+          INSERT INTO Votes(awardid, racerid, voterid)
+            VALUES(99, 4, (SELECT voterid FROM Voters WHERE identifier = 'stray-voter'))"
+venue_db "INSERT INTO Awards(awardid, awardname, awardtypeid, classid, rankid, racerid, sort)
+            VALUES(99, 'Off Ballot', 1, 0, 0, 0, 99)" 2>/dev/null || true
+[ "`ballot_results | jq '[.awards[] | select(.awardid == 99)] | length'`" = 0 ] \
+    || test_fails "ballot.results counted votes for an award not on the ballot"
+[ "`ballot_results | jq '[.awards[] | select(.awardid == 1)] | length'`" = 1 ] \
+    || test_fails "ballot.results lost the award on the ballot"
+venue_db "DELETE FROM Votes WHERE awardid = 99; DELETE FROM Voters WHERE identifier = 'stray-voter'; DELETE FROM Awards WHERE awardid = 99"
+
+# Venue vote.php redirects to the mirror once mirror-public-url is set
+code=`curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$VENUE_URL/vote.php"`
+[ "$code" = "302 $MIRROR_URL/vote.php" ] || test_fails "venue vote.php redirect: $code"
+code=`curl -s -o /dev/null -w '%{http_code}' "$MIRROR_URL/vote.php"`
+[ "$code" = 200 ] || test_fails "mirror vote.php should not redirect: $code"
+
+# --clear-votes: mirror first, then the venue
+agent --clear-votes || test_fails "--clear-votes failed"
+[ "`mirror_db 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "mirror votes not cleared"
+[ "`mirror_db 'SELECT COUNT(*) FROM Voters'`" = 0 ] || test_fails "mirror voters not cleared"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "venue votes not cleared"
+[ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 0 ] || test_fails "venue voters not cleared"
+
+# --clear-votes with the mirror unreachable leaves the venue alone
+mirror_vote 1 '[7]' | check_jsuccess
+agent --once || test_fails "vote --once before failing clear failed"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue should have the new vote"
+if php "$AGENT" --config "$AGENT_DIR/bad.conf" --clear-votes; then
+    test_fails "--clear-votes with a wrong token should fail"
+fi
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue votes cleared although the mirror refused"
+agent --clear-votes || test_fails "second --clear-votes failed"
 
 echo "test-mirror-sync: OK"
