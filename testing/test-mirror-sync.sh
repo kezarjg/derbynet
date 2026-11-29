@@ -143,14 +143,40 @@ agent --once || test_fails "changed photo --once failed"
 [ "`agent --status | jq .photos_sent`" = 1 ] || test_fails "changed photo not resent"
 cmp "$VP/racers/0-cropped/x.jpg" "$T/mirror/racers/0-cropped/x.jpg" || test_fails "changed photo not updated"
 
-# A failed upload fails the round and isn't recorded
-sleep 1
-php -r '$im = imagecreatetruecolor(24, 24); imagejpeg($im, $argv[1]);' "$VP/cars/c.jpg"
-if php "$AGENT" --config "$AGENT_DIR/bad.conf" --once; then
-    test_fails "photo upload with a wrong token should fail"
+# A failure at the photo step (the mirror's cars directory isn't writable): the
+# round fails, the file isn't recorded; once fixed it is uploaded and recorded.
+cp "$VP/cars/c.jpg" "$VP/cars/d.jpg"
+chmod 555 "$T/mirror/cars"
+if agent --once; then
+    chmod 755 "$T/mirror/cars"
+    test_fails "--once should fail when the mirror can't write the photo"
 fi
-agent --once || test_fails "photo --once after failure failed"
+chmod 755 "$T/mirror/cars"
+agent --status | jq -e '.ok == false' >/dev/null || test_fails "status should report the photo failure"
+jq -e 'has("cars:d.jpg") | not' "$AGENT_DIR/state/photos.json" >/dev/null \
+    || test_fails "a photo that failed to upload was recorded"
+[ ! -e "$T/mirror/cars/d.jpg" ] || test_fails "d.jpg reached a read-only directory"
+agent --once || test_fails "photo --once after fixing the directory failed"
 [ "`agent --status | jq .photos_sent`" = 1 ] || test_fails "failed photo not retried"
+jq -e 'has("cars:d.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fails "d.jpg not recorded after upload"
+[ -f "$T/mirror/cars/d.jpg" ] || test_fails "d.jpg not on the mirror"
+
+# One poison file (the mirror refuses a backslash in the name) doesn't block the
+# others, but the round still fails; non-image files are never tried.
+cp "$VP/cars/c.jpg" "$VP/racers/0-cropped/good.jpg"
+cp "$VP/cars/c.jpg" "$VP/racers/bad\\name.jpg"
+echo "<?php" > "$VP/racers/shell.php"
+if agent --once 2>"$AGENT_DIR/err.txt"; then
+    test_fails "--once should fail while a photo is refused"
+fi
+grep -q 'bad.name.jpg' "$AGENT_DIR/err.txt" || test_fails "poison file not logged"
+grep -q "$MIRROR_TOKEN" "$AGENT_DIR/err.txt" && test_fails "token in the log"
+grep -q 'shell.php' "$AGENT_DIR/err.txt" && test_fails "non-image file was tried"
+[ -f "$T/mirror/racers/0-cropped/good.jpg" ] || test_fails "good photo blocked by the poison file"
+jq -e 'has("racers:0-cropped/good.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fails "good photo not recorded"
+[ ! -e "$T/mirror/racers/shell.php" ] || test_fails "shell.php uploaded"
+rm -f "$VP/racers/bad\\name.jpg"
+agent --once || test_fails "--once after removing the poison file failed"
 
 # The photo endpoint refuses paths that escape the photo directory (and needs the token)
 photo_post() {  # $1 = kind, $2 = relpath
@@ -162,11 +188,17 @@ photo_post racers ../evil.jpg | check_jfailure
 photo_post racers 0-cropped/../../evil.jpg | check_jfailure
 photo_post racers /tmp/evil-abs.jpg | check_jfailure
 photo_post racers "" | check_jfailure
+photo_post racers x.php | check_jfailure
+photo_post racers .htaccess | check_jfailure
+photo_post racers 0-cropped/.hidden.jpg | check_jfailure
+photo_post racers .hid/x.jpg | check_jfailure
+photo_post racers noext | check_jfailure
 photo_post bogus x.jpg | check_jfailure
 curl -s -H "X-Derby-Mirror-Token: wrong" -F action=mirror.photo -F kind=racers -F relpath=w.jpg \
      -F "file=@$VP/cars/c.jpg" "$MIRROR_URL/action.php" | check_jfailure
 [ ! -e "$T/mirror/evil.jpg" ] && [ ! -e "$T/evil.jpg" ] && [ ! -e /tmp/evil-abs.jpg ] \
-    && [ ! -e "$T/mirror/racers/w.jpg" ] || test_fails "a refused photo was written"
+    && [ ! -e "$T/mirror/racers/w.jpg" ] && [ ! -e "$T/mirror/racers/x.php" ] \
+    && [ ! -e "$T/mirror/racers/.htaccess" ] && [ ! -e "$T/mirror/racers/0-cropped/.hidden.jpg" ] || test_fails "a refused photo was written"
 photo_post cars ok/new.jpg | check_jsuccess
 [ -f "$T/mirror/cars/ok/new.jpg" ] || test_fails "photo in a new subdirectory not written"
 

@@ -11,18 +11,20 @@
 require_once('inc/mirror.inc');
 
 // True if $relpath is a plain relative path with no empty, '.' or '..'
-// components and no NUL or backslash.
+// components, no component starting with a dot, no NUL or backslash, and an
+// image extension (so nothing executable or a .htaccess can be planted).
 function mirror_relpath_ok($relpath) {
   if ($relpath === '' || strpos($relpath, "\0") !== false || strpos($relpath, '\\') !== false
       || $relpath[0] == '/') {
     return false;
   }
   foreach (explode('/', $relpath) as $part) {
-    if ($part === '' || $part === '.' || $part === '..') {
+    if ($part === '' || $part[0] == '.') {
       return false;
     }
   }
-  return true;
+  return in_array(strtolower(pathinfo($relpath, PATHINFO_EXTENSION)),
+                  array('jpg', 'jpeg', 'png', 'gif', 'webp'), true);
 }
 
 // Create $dir (and parents) if needed; returns whether it's a directory.
@@ -51,7 +53,7 @@ if (!mirror_token_ok()) {
   if ($base === '') {
     json_failure('badkind', 'kind must be racers or cars, and the mirror must have that directory.');
   } else if (!is_string($relpath) || !mirror_relpath_ok($relpath)) {
-    json_failure('badpath', 'relpath must be a relative path without . or .. parts.');
+    json_failure('badpath', 'relpath must be a relative path of an image file (jpg, jpeg, png, gif, webp) without dot-leading parts.');
   } else if (!isset($_FILES['file']) || !is_uploaded_file($_FILES['file']['tmp_name'])
              || $_FILES['file']['error'] != UPLOAD_ERR_OK) {
     json_failure('nofile', 'No file was uploaded.');

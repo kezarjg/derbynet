@@ -31,6 +31,7 @@ const RELEASE_KEY = 'mirror-release-results';
 const PUBLIC_URL_KEY = 'mirror-public-url';
 const BALLOTID = 1;           // the only ballot DerbyNet supports (inc/voterid.inc)
 const CLEAR_LOCK_TIMEOUT = 60; // seconds --clear-votes waits for a running round
+const PHOTO_EXTENSIONS = array('jpg', 'jpeg', 'png', 'gif', 'webp');
 const DB_BUSY_SECONDS = 10;   // DerbyNet's web server writes the same database
 
 // ---------------------------------------------------------------- config ---
@@ -334,7 +335,8 @@ function photo_content_type($name) {
 }
 
 // Regular files under $dir, as relpath => array(size, mtime).  Symbolic links,
-// anything whose real path isn't under $dir, and dot files are skipped.
+// anything whose real path isn't under $dir, dot files and files without an
+// image extension are skipped.
 function list_photo_files($dir) {
   $files = array();
   $root = $dir === '' ? false : realpath($dir);
@@ -344,7 +346,8 @@ function list_photo_files($dir) {
   $iter = new RecursiveIteratorIterator(
     new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
   foreach ($iter as $path => $info) {
-    if ($info->isLink() || !$info->isFile() || $info->getFilename()[0] == '.') {
+    if ($info->isLink() || !$info->isFile() || $info->getFilename()[0] == '.'
+        || !in_array(strtolower($info->getExtension()), PHOTO_EXTENSIONS, true)) {
       continue;
     }
     $real = realpath($path);
@@ -359,13 +362,16 @@ function list_photo_files($dir) {
 }
 
 // Upload photos whose (relpath, size, mtime) differ from state_dir/photos.json.
-// Each is recorded only once its upload succeeded; a failure stops the round
-// but leaves earlier uploads recorded.  Returns the number uploaded.
+// Each is recorded only once its upload succeeded.  A file that can't be sent
+// is logged (path and reason, never the token) and skipped, so it doesn't hold
+// up the others; if any failed, the round fails at the end (and is retried
+// with backoff).  Returns the number uploaded.
 function push_photos($config, PDO $db) {
   $dirs = photo_dirs($db);
   $path = state_path($config, 'photos.json');
   $done = read_json_file($path);
   $count = 0;
+  $failures = array();
   foreach ($dirs as $kind => $dir) {
     $root = $dir === '' ? false : realpath($dir);
     foreach (list_photo_files($dir) as $relpath => $stat) {
@@ -373,16 +379,25 @@ function push_photos($config, PDO $db) {
       if (isset($done[$key]) && $done[$key] === $stat) {
         continue;
       }
-      $contents = @file_get_contents("$root/$relpath");
-      if ($contents === false) {
-        throw new RuntimeException("Can't read $root/$relpath");
+      try {
+        $contents = @file_get_contents("$root/$relpath");
+        if ($contents === false) {
+          throw new RuntimeException("can't read file");
+        }
+        mirror_post_file($config, 'mirror.photo', array('kind' => $kind, 'relpath' => $relpath),
+                         'photo', $contents, photo_content_type($relpath));
+      } catch (Throwable $e) {
+        fwrite(STDERR, "derby-mirror: photo $key not sent: ".$e->getMessage()."\n");
+        $failures[] = $key;
+        continue;
       }
-      mirror_post_file($config, 'mirror.photo', array('kind' => $kind, 'relpath' => $relpath),
-                       'photo', $contents, photo_content_type($relpath));
       $done[$key] = $stat;
       write_json_file($path, $done);
       ++$count;
     }
+  }
+  if (count($failures) > 0) {
+    throw new RuntimeException(count($failures).' photo(s) not sent, first: '.$failures[0]);
   }
   return $count;
 }
