@@ -40,9 +40,8 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 
 ## Venue network
 
-- **Router:** GL.iNet GL-AR750 (Creta). Keep the stock GL.iNet firmware
-  (OpenWrt underneath, with LuCI under Advanced settings). Don't switch to
-  plain OpenWrt unless stock can't do something needed.
+- **Router:** a GL.iNet GL-AR750. The user owns two of them (see below), and
+  which one goes to the venue isn't decided yet.
 - **Load:** about 6–12 devices: the venue PC, 1–2 coordinator laptops, onn
   sticks, and maybe a check-in laptop. Parents use their own phone data to
   reach the Swarm mirror and never join this network.
@@ -60,29 +59,38 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
     tether as the main uplink.
 - **Requirement (user, 2026-11-29): Claude must be able to reach the router for
   diagnosis and testing.**
-  - Claude's machine (`devbox`) is on kezarnet, the user's Tailscale network.
-    kezarnet runs on a self-hosted Headscale server at `headscale.kezarnet.com`
-    and spans the user's home and the scout barn.
-  - **The user owns two GL-AR750s. Don't confuse them.** Identify each one by
-    the MAC address on its bottom label, never by its tailnet name alone.
-    Record which MAC is the venue router here once known, and give that
-    router's hostname and tailnet node a distinct name (proposed:
-    `ar750-derby`), plus a physical label.
-  - **One of the AR750s is already a node on kezarnet** (`ar750-travel`, 100.64.0.1).
-    It was last seen about 196 days before 2026-11-29, so Tailscale has run on
-    it before. Plan: power on the venue unit and check whether it is that node (compare MACs). If its node key has
-    expired, re-authorise it on Headscale. Then Claude reaches it over SSH at
-    its tailnet address from anywhere, at home or at the venue. Use key login
-    with `devbox`'s key, and keep password login as a fallback.
-  - Backup path: the venue PC also joins kezarnet, so Claude can reach the PC
-    (DerbyNet, timer, recorder) and, through it, the router on the LAN. Both
-    paths are outbound-only, so the mirror design's rule (nothing at the venue
-    accepts inbound connections) still holds.
-  - Risk: the school web filter may block the Headscale server or Tailscale's
-    relays. Test this along with the mirror's reachability. The phone tether is
-    the fallback.
-  - Check that Tailscale on the AR750 survives a firmware update. Its flash is
-    small, so the update may wipe it.
+- **The two AR750s. Don't confuse them.** Found in the user's infrastructure
+  repo on 2026-11-29:
+  - **"Travel" unit:**
+    - Runs vanilla OpenWrt 24.10.5. Its SSID is `GL-AR750-1d8`, on 2.4 GHz
+      only. The 5 GHz AP is disabled on purpose: the ath10k firmware crashes
+      when it runs AP and STA together.
+    - Its LAN is `172.20.101.0/24`, with SSH on port 2222. The key is
+      `shared/ssh-keys/openwrt-travel-router` in the infrastructure repo.
+    - It already does what the venue needs: travelmate joins venue Wi-Fi,
+      with wired WAN preferred and an AT&T USB hotspot as automatic fallback
+      (metric 25).
+    - Documented in the infrastructure repo at
+      `shared/configs/openwrt-travel-router/README.md`.
+    - **Tailscale on this router was tried and reverted (2026-05-16).** It ran
+      out of memory and became unresponsive (128 MB RAM, single-core MIPS).
+      The `ar750-travel` node on kezarnet is a stale leftover from that
+      attempt. Don't plan on running Tailscale on either AR750.
+  - **"PortableNet" unit:** broadcasts `PortableNet-5G`, which looks like
+    stock GL.iNet firmware. An archived Old Stone inventory lists it at
+    `192.168.3.26` on the Media VLAN, marked offline. It was powered on at Old
+    Stone on 2026-11-29 but didn't answer at that address.
+  - Tell them apart by SSID and by the MAC on the bottom label. Once the venue
+    unit is chosen, give it a distinct hostname and a physical label.
+- **Access plan (revised):**
+  - At the venue, the **venue PC is the jump host.** It joins kezarnet
+    (Tailscale, outbound-only), and Claude reaches the router through it over
+    the LAN. This keeps the mirror design's rule that nothing accepts inbound
+    connections.
+  - At home, Claude reaches the router through its WAN side on the home
+    network, as the travel unit's README already describes.
+  - Risk: the school web filter may block Headscale or Tailscale's relays.
+    Test that along with the mirror. The phone/hotspot tether is the fallback.
 
 ## Open items
 
