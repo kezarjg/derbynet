@@ -1,0 +1,84 @@
+#!/bin/bash
+#
+# derby-bootstrap: first-time setup of DerbyNet on the venue PC.
+#
+#   curl -fsSL https://github.com/kezarjg/derbynet/releases/latest/download/derby-bootstrap | sudo bash
+#
+# - the timer comes from upstream's apt repo (derbynet.org)
+# - the server comes from the fork's releases, via derby-update
+# - an apt pin stops derbynet.org's derbynet-server from ever replacing it
+# - /etc/derbynet.conf points the timer at the local server, headless
+#
+# The Timer password is NOT set here; add it after running DerbyNet's setup.
+
+DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
+DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
+DERBY_ETC="${DERBY_ETC:-/etc}"
+DERBY_KEYRINGS="${DERBY_KEYRINGS:-/usr/share/keyrings}"
+
+UPSTREAM_KEY_URL="https://derbynet.org/debian/derbynet.gpg"
+UPSTREAM_SOURCE="deb [arch=all signed-by=/usr/share/keyrings/derbynet-archive-keyring.gpg] https://derbynet.org/debian stable main"
+CONF_MARKER="# --- derby-venue settings (written by derby-bootstrap) ---"
+
+# write_apt_source: upstream apt repo and its signing key (for the timer).
+write_apt_source() {
+  local key="$DERBY_KEYRINGS/derbynet-archive-keyring.gpg" tmp
+  mkdir -p "$DERBY_KEYRINGS" "$DERBY_ETC/apt/sources.list.d"
+  tmp="$(mktemp)"
+  if ! curl -fsSL -o "$tmp" "$UPSTREAM_KEY_URL" || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    echo "derby-bootstrap: could not fetch $UPSTREAM_KEY_URL" >&2
+    return 1
+  fi
+  install -m 0644 "$tmp" "$key"
+  rm -f "$tmp"
+  echo "$UPSTREAM_SOURCE" > "$DERBY_ETC/apt/sources.list.d/derbynet.list"
+}
+
+# write_apt_pin: never take derbynet-server from derbynet.org.
+write_apt_pin() {
+  mkdir -p "$DERBY_ETC/apt/preferences.d"
+  printf 'Package: derbynet-server\nPin: origin derbynet.org\nPin-Priority: -1\n' \
+    > "$DERBY_ETC/apt/preferences.d/derbynet-server-fork"
+}
+
+# write_timer_conf: point the timer at the local server, headless.  The file
+# is shipped by derbynet-extras as a commented template, so append our block
+# unless an active DERBYNET_SERVER line (ours or the user's) is already there.
+write_timer_conf() {
+  local f="$DERBY_ETC/derbynet.conf"
+  mkdir -p "$DERBY_ETC"
+  if [ -f "$f" ] && grep -qE '^[[:space:]]*DERBYNET_SERVER=' "$f"; then
+    return 0
+  fi
+  cat >> "$f" <<EOF
+
+$CONF_MARKER
+DERBYNET_SERVER="http://localhost/derbynet"
+TIMER_ARGS="\$TIMER_ARGS -u Timer"
+TIMER_ARGS="\$TIMER_ARGS -x"
+# After DerbyNet's setup, if the Timer role has a password, add:
+# TIMER_ARGS="\$TIMER_ARGS -p <timer password>"
+EOF
+}
+
+main() {
+  set -euo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get install -y curl ca-certificates jq sqlite3
+  write_apt_source
+  write_apt_pin
+  apt-get update
+  apt-get install -y derbynet-timer
+  mkdir -p "$DERBY_SBIN"
+  curl -fsSL -o "$DERBY_SBIN/derby-update" "$DERBY_RELEASE_BASE/latest/download/derby-update"
+  chmod 0755 "$DERBY_SBIN/derby-update"
+  "$DERBY_SBIN/derby-update"
+  write_timer_conf
+  systemctl restart derbynet-timer 2>/dev/null || true
+  "$DERBY_SBIN/derby-update" --status
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]] || [[ -z "${BASH_SOURCE[0]:-}" ]]; then
+  main "$@"
+fi
