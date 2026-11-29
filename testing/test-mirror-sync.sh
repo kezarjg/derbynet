@@ -74,6 +74,22 @@ agent --once || test_fails "third --once failed"
 [ "`mirror_db 'SELECT firstname FROM RegistrationInfo WHERE racerid = 1'`" = Renamed ] \
     || test_fails "rename did not reach the mirror"
 
+# --- A failed push: non-zero exit, signatures untouched; next good round sends ---
+curl_postj action.php "action=racer.edit&racer=2&firstname=Again" | check_jsuccess
+sed -e 's/^token = .*/token = wrong-token/' "$AGENT_DIR/derby-mirror.conf" > "$AGENT_DIR/bad.conf"
+cp "$AGENT_DIR/state/signatures.json" "$AGENT_DIR/sig.before"
+if php "$AGENT" --config "$AGENT_DIR/bad.conf" --once; then
+    test_fails "--once with a wrong token should fail"
+fi
+cmp -s "$AGENT_DIR/state/signatures.json" "$AGENT_DIR/sig.before" \
+    || test_fails "signatures.json changed after a failed push"
+php "$AGENT" --config "$AGENT_DIR/bad.conf" --status | jq -e '.ok == false' >/dev/null \
+    || test_fails "status should report the failure"
+agent --once || test_fails "good --once after failure failed"
+[ "`sent_names`" = "RegistrationInfo" ] || test_fails "pending table not sent after failure: `sent_names`"
+[ "`mirror_db 'SELECT firstname FROM RegistrationInfo WHERE racerid = 2'`" = Again ] \
+    || test_fails "pending change did not reach the mirror"
+
 # --- Release switch: the real racerid appears, only Awards resent ---
 VENUE_AWARD_RACERID=`sqlite3 $T/venue/derbynet.sqlite3 'SELECT racerid FROM Awards'`
 [ "$VENUE_AWARD_RACERID" != 0 ] || test_fails "venue award has no racerid"

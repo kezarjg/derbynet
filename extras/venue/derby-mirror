@@ -78,7 +78,7 @@ function write_json_file($path, $value) {
     throw new RuntimeException("Can't create $dir");
   }
   $tmp = $path.'.tmp';
-  if (file_put_contents($tmp, json_encode($value, JSON_PRETTY_PRINT)."\n") === false
+  if (file_put_contents($tmp, json_or_throw($value)."\n") === false
       || !rename($tmp, $path)) {
     throw new RuntimeException("Can't write $path");
   }
@@ -98,6 +98,16 @@ function write_status($config, $ok, $tables_sent, $error) {
                         'time' => date('c'),
                         'tables_sent' => $tables_sent,
                         'error' => $error));
+}
+
+// JSON-encode or fail loudly; never return an empty or false value.  Invalid
+// UTF-8 bytes in venue data are substituted rather than blocking a table.
+function json_or_throw($value) {
+  $json = json_encode($value, JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+  if ($json === false || $json === '') {
+    throw new RuntimeException('Cannot encode data as JSON: '.json_last_error_msg());
+  }
+  return $json;
 }
 
 // ------------------------------------------------------------ venue data ---
@@ -153,7 +163,7 @@ function table_signature(PDO $db, $table, $released = true) {
       $max = $row[0];
     }
   }
-  return count($rows).':'.$max.':'.md5(json_encode($rows));
+  return count($rows).':'.$max.':'.md5(json_or_throw($rows));
 }
 
 function raceinfo_to_send(PDO $db) {
@@ -228,7 +238,7 @@ function push_changed_tables($config, PDO $db) {
   foreach (MIRROR_TABLES as $table) {
     $current[$table] = table_signature($db, $table, $released);
   }
-  $current['_raceinfo'] = md5(json_encode(array(raceinfo_to_send($db), photo_dirs($db))));
+  $current['_raceinfo'] = md5(json_or_throw(array(raceinfo_to_send($db), photo_dirs($db))));
 
   $changed = array();
   foreach (MIRROR_TABLES as $table) {
@@ -242,7 +252,7 @@ function push_changed_tables($config, PDO $db) {
   }
 
   mirror_post($config, 'mirror.put',
-              array('payload' => json_encode(build_payload($db, $changed, $released))));
+              array('payload' => json_or_throw(build_payload($db, $changed, $released))));
   // Only now does the mirror have these; remember them.
   write_signatures($config, $current);
   return $changed;
@@ -263,11 +273,11 @@ function run_once($config, $force_all) {
     $sent = sync_round($config, $force_all);
     write_status($config, true, $sent, '');
     return true;
-  } catch (Exception $e) {
+  } catch (Throwable $e) {
     fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
     try {
       write_status($config, false, array(), $e->getMessage());
-    } catch (Exception $e2) {
+    } catch (Throwable $e2) {
       fwrite(STDERR, 'derby-mirror: '.$e2->getMessage()."\n");
     }
     return false;
@@ -276,11 +286,15 @@ function run_once($config, $force_all) {
 
 function run_loop($config, $force_all) {
   $delay = SYNC_INTERVAL;
+  $failing = false;
   while (true) {
     if (run_once($config, $force_all)) {
       $delay = SYNC_INTERVAL;
+      $failing = false;
     } else {
-      $delay = min($delay * 2, MAX_BACKOFF);
+      // First failure waits 2 s, then 4, 8, 16, capped at 30
+      $delay = $failing ? min($delay * 2, MAX_BACKOFF) : SYNC_INTERVAL;
+      $failing = true;
     }
     $force_all = false;
     sleep($delay);
