@@ -192,6 +192,21 @@ agent --clear-votes || test_fails "--clear-votes failed"
 [ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "venue votes not cleared"
 [ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 0 ] || test_fails "venue voters not cleared"
 
+# A round and --clear-votes can't overlap: while another holder has the lock,
+# both wait for it.
+LOCK=$AGENT_DIR/state/derby-mirror.lock
+for cmd in "--once" "--clear-votes"; do
+    flock "$LOCK" sleep 3 &
+    sleep 0.5
+    start=$(date +%s%N)
+    agent $cmd || test_fails "$cmd failed while waiting for the lock"
+    elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+    wait
+    [ "$elapsed_ms" -ge 2000 ] || test_fails "$cmd did not wait for the lock (took $elapsed_ms ms)"
+done
+mirror_vote 1 '[7]' | check_jsuccess
+agent --once || test_fails "vote --once after lock test failed"
+
 # --clear-votes with the mirror unreachable leaves the venue alone
 mirror_vote 1 '[7]' | check_jsuccess
 agent --once || test_fails "vote --once before failing clear failed"

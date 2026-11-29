@@ -30,6 +30,7 @@ const HTTP_TIMEOUT = 60;      // seconds
 const RELEASE_KEY = 'mirror-release-results';
 const PUBLIC_URL_KEY = 'mirror-public-url';
 const BALLOTID = 1;           // the only ballot DerbyNet supports (inc/voterid.inc)
+const CLEAR_LOCK_TIMEOUT = 60; // seconds --clear-votes waits for a running round
 const DB_BUSY_SECONDS = 10;   // DerbyNet's web server writes the same database
 
 // ---------------------------------------------------------------- config ---
@@ -295,6 +296,63 @@ function push_changed_tables($config, PDO $db) {
   return $changed;
 }
 
+// An exclusive lock on state_dir/derby-mirror.lock, so a round and
+// --clear-votes (or two agents) never overlap: a pull that fetched before the
+// mirror was cleared must not write after the venue was cleared.  Waits up to
+// $timeout seconds (null = as long as it takes).  Returns the lock handle;
+// the lock is released when the handle is closed or the process exits.
+function acquire_lock($config, $timeout) {
+  $dir = $config['state_dir'];
+  if (!is_dir($dir) && !@mkdir($dir, 0755, true)) {
+    throw new RuntimeException("Can't create $dir");
+  }
+  $path = $dir.'/derby-mirror.lock';
+  $handle = @fopen($path, 'c');
+  if ($handle === false) {
+    throw new RuntimeException("Can't open $path");
+  }
+  $deadline = $timeout === null ? null : microtime(true) + $timeout;
+  while (!flock($handle, LOCK_EX | LOCK_NB)) {
+    if ($deadline !== null && microtime(true) >= $deadline) {
+      fclose($handle);
+      throw new RuntimeException("Another derby-mirror round holds $path; gave up waiting after $timeout s");
+    }
+    usleep(100000);
+  }
+  return $handle;
+}
+
+// Venue write transactions.  SQLite gets BEGIN IMMEDIATE so it takes the write
+// lock up front and waits on the busy timeout, instead of failing with BUSY
+// between a read and the first write.
+function begin_write(PDO $db) {
+  if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) == 'sqlite') {
+    $db->exec('BEGIN IMMEDIATE');
+  } else {
+    $db->beginTransaction();
+  }
+}
+
+function commit_write(PDO $db) {
+  if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) == 'sqlite') {
+    $db->exec('COMMIT');
+  } else {
+    $db->commit();
+  }
+}
+
+function rollback_write(PDO $db) {
+  try {
+    if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) == 'sqlite') {
+      $db->exec('ROLLBACK');
+    } else if ($db->inTransaction()) {
+      $db->rollBack();
+    }
+  } catch (Throwable $e) {
+    // No transaction was open (BEGIN itself failed); the original error matters.
+  }
+}
+
 // Bring the votes cast on the mirror back to the venue.  Voters are matched on
 // their session identifier (voterids differ between the two databases).  For
 // each (voter, award) the mirror has votes for, the venue's votes are replaced
@@ -313,7 +371,7 @@ function pull_votes($config, PDO $db) {
     $wanted[(string) $vote['identifier']][(int) $vote['awardid']][] = (int) $vote['racerid'];
   }
 
-  $db->beginTransaction();
+  begin_write($db);
   try {
     $find_voter = $db->prepare('SELECT voterid FROM Voters WHERE identifier = :identifier');
     $add_voter = $db->prepare('INSERT INTO Voters(ballotid, identifier, when_cast, ip_addr)'
@@ -359,11 +417,9 @@ function pull_votes($config, PDO $db) {
     if ($config['public_url'] !== '') {
       write_public_url($db, rtrim($config['public_url'], '/'));
     }
-    $db->commit();
+    commit_write($db);
   } catch (Throwable $e) {
-    if ($db->inTransaction()) {
-      $db->rollBack();
-    }
+    rollback_write($db);
     throw $e;
   }
 }
@@ -382,20 +438,21 @@ function write_public_url(PDO $db, $url) {
 }
 
 // Mirror first; the venue is only touched once the mirror has said it's done.
+// Holds the round lock throughout, so no pull can slip between the two clears.
 function clear_votes($config) {
+  $lock = acquire_lock($config, CLEAR_LOCK_TIMEOUT);
   mirror_post($config, 'mirror.clear-votes', array());
   $db = open_venue_db($config);
-  $db->beginTransaction();
+  begin_write($db);
   try {
     $db->exec('DELETE FROM Votes');
     $db->exec('DELETE FROM Voters');
-    $db->commit();
+    commit_write($db);
   } catch (Throwable $e) {
-    if ($db->inTransaction()) {
-      $db->rollBack();
-    }
+    rollback_write($db);
     throw $e;
   }
+  fclose($lock);
 }
 
 function sync_round($config, $force_all) {
@@ -413,6 +470,7 @@ function sync_round($config, $force_all) {
 
 function run_once($config, $force_all) {
   try {
+    $lock = acquire_lock($config, null);  // held until the round ends
     $sent = sync_round($config, $force_all);
     write_status($config, true, $sent, '');
     return true;
