@@ -1,6 +1,8 @@
 ## docker build -t derbynet_server -f installer/docker/Dockerfile .
 
-FROM alpine
+# Pinned: the generic php packages resolve to PHP 8.5 from Alpine 3.23 on, but
+# this Dockerfile expects PHP 8.4 (php-fpm84, /etc/php84).
+FROM alpine:3.22
 LABEL org.opencontainers.image.authors=jeffpiazza
 LABEL description="DerbyNet is the new standard in race management software for Pinewood Derby events.  \
 Visit http://jeffpiazza.github.io/derbynet/ for more information about DerbyNet."
