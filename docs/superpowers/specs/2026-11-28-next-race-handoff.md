@@ -57,7 +57,7 @@ All records are in the infrastructure repo, branch `derby-router`:
 - Installed by `derby-bootstrap` from the fork's GitHub releases (design
   `2026-11-29-venue-build-and-update-design.md`, code on branch
   `feature/venue-deploy` in `extras/venue/`, README `extras/venue/README.md`).
-- Server `derbynet-server` 11.0-1873+kezar.84857d2. Timer `derbynet-timer`
+- Server `derbynet-server` 11.0-1875+kezar.a9498b9 (includes the review fixes for restore and backup). Timer `derbynet-timer`
   11.0-1859 from derbynet.org. The apt pin was verified: derbynet.org's server
   sits at priority -1.
 - `derbynet-timer.service` (user `derbytimer`, dialout) is enabled. It retries
