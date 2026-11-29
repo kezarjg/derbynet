@@ -12,7 +12,7 @@
 //                                refuses), and exit
 //   derby-mirror --config FILE   default /etc/derby-mirror.conf
 //
-// Each round is: push changed tables, pull votes, (later) send photos.  The
+// Each round is: push changed tables, pull votes, send new and changed photos.  The
 // venue stays the authority: the only things the agent writes there are the
 // votes parents cast on the mirror and RaceInfo mirror-public-url (from the
 // config's public_url, so the venue's vote page can point parents at the
@@ -106,11 +106,12 @@ function write_signatures($config, $signatures) {
   write_json_file(state_path($config, 'signatures.json'), $signatures);
 }
 
-function write_status($config, $ok, $tables_sent, $error) {
+function write_status($config, $ok, $tables_sent, $photos_sent, $error) {
   write_json_file(state_path($config, 'status.json'),
                   array('ok' => $ok,
                         'time' => date('c'),
                         'tables_sent' => $tables_sent,
+                        'photos_sent' => $photos_sent,
                         'error' => $error));
 }
 
@@ -296,6 +297,96 @@ function push_changed_tables($config, PDO $db) {
   return $changed;
 }
 
+// Multipart/form-data POST of one file (PHP streams only; no curl extension).
+// $fields are plain text parts.
+function mirror_post_file($config, $action, $fields, $filename, $contents, $content_type) {
+  $boundary = '----derbymirror'.bin2hex(random_bytes(12));
+  $body = '';
+  foreach (array('action' => $action) + $fields as $name => $value) {
+    $body .= "--$boundary\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n";
+  }
+  $body .= "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\n"
+         ."Content-Type: $content_type\r\n\r\n".$contents."\r\n--$boundary--\r\n";
+  $context = stream_context_create(array('http' => array(
+    'method' => 'POST',
+    'header' => "Content-Type: multipart/form-data; boundary=$boundary\r\n"
+               ."X-Derby-Mirror-Token: {$config['token']}\r\n",
+    'content' => $body,
+    'timeout' => HTTP_TIMEOUT,
+    'ignore_errors' => true)));
+  $text = @file_get_contents($config['mirror_url'].'/action.php', false, $context);
+  if ($text === false) {
+    throw new RuntimeException("Can't reach {$config['mirror_url']}");
+  }
+  $response = json_decode($text, true);
+  $summary = is_array($response) && isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
+  if ($summary != 'success') {
+    $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
+    throw new RuntimeException("$action: mirror answered $summary ($code)");
+  }
+}
+
+function photo_content_type($name) {
+  $types = array('jpg' => 'image/jpeg', 'jpeg' => 'image/jpeg', 'png' => 'image/png',
+                 'gif' => 'image/gif', 'webp' => 'image/webp');
+  $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+  return isset($types[$ext]) ? $types[$ext] : 'application/octet-stream';
+}
+
+// Regular files under $dir, as relpath => array(size, mtime).  Symbolic links,
+// anything whose real path isn't under $dir, and dot files are skipped.
+function list_photo_files($dir) {
+  $files = array();
+  $root = $dir === '' ? false : realpath($dir);
+  if ($root === false || !is_dir($root)) {
+    return $files;
+  }
+  $iter = new RecursiveIteratorIterator(
+    new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
+  foreach ($iter as $path => $info) {
+    if ($info->isLink() || !$info->isFile() || $info->getFilename()[0] == '.') {
+      continue;
+    }
+    $real = realpath($path);
+    if ($real === false || strpos($real, $root.'/') !== 0) {
+      continue;
+    }
+    $relpath = substr($real, strlen($root) + 1);
+    $files[$relpath] = array($info->getSize(), $info->getMTime());
+  }
+  ksort($files);
+  return $files;
+}
+
+// Upload photos whose (relpath, size, mtime) differ from state_dir/photos.json.
+// Each is recorded only once its upload succeeded; a failure stops the round
+// but leaves earlier uploads recorded.  Returns the number uploaded.
+function push_photos($config, PDO $db) {
+  $dirs = photo_dirs($db);
+  $path = state_path($config, 'photos.json');
+  $done = read_json_file($path);
+  $count = 0;
+  foreach ($dirs as $kind => $dir) {
+    $root = $dir === '' ? false : realpath($dir);
+    foreach (list_photo_files($dir) as $relpath => $stat) {
+      $key = "$kind:$relpath";
+      if (isset($done[$key]) && $done[$key] === $stat) {
+        continue;
+      }
+      $contents = @file_get_contents("$root/$relpath");
+      if ($contents === false) {
+        throw new RuntimeException("Can't read $root/$relpath");
+      }
+      mirror_post_file($config, 'mirror.photo', array('kind' => $kind, 'relpath' => $relpath),
+                       'photo', $contents, photo_content_type($relpath));
+      $done[$key] = $stat;
+      write_json_file($path, $done);
+      ++$count;
+    }
+  }
+  return $count;
+}
+
 // An exclusive lock on state_dir/derby-mirror.lock, so a round and
 // --clear-votes (or two agents) never overlap: a pull that fetched before the
 // mirror was cleared must not write after the venue was cleared.  Waits up to
@@ -464,20 +555,20 @@ function sync_round($config, $force_all) {
   // The push is acknowledged and remembered by now; a failure here fails the
   // round (and backs off) without undoing that.
   pull_votes($config, $db);
-  // Later: send photos.
-  return $sent;
+  $photos = push_photos($config, $db);
+  return array($sent, $photos);
 }
 
 function run_once($config, $force_all) {
   try {
     $lock = acquire_lock($config, null);  // held until the round ends
-    $sent = sync_round($config, $force_all);
-    write_status($config, true, $sent, '');
+    list($sent, $photos) = sync_round($config, $force_all);
+    write_status($config, true, $sent, $photos, '');
     return true;
   } catch (Throwable $e) {
     fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
     try {
-      write_status($config, false, array(), $e->getMessage());
+      write_status($config, false, array(), 0, $e->getMessage());
     } catch (Throwable $e2) {
       fwrite(STDERR, 'derby-mirror: '.$e2->getMessage()."\n");
     }

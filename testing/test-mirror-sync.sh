@@ -17,6 +17,7 @@ set -e -E -o pipefail
 source `dirname $0`/common.sh
 
 mirror_db() { sqlite3 "$MIRROR_DB" "$1"; }
+venue_db() { sqlite3 -cmd '.timeout 5' "$T/venue/derbynet.sqlite3" "$1"; }
 
 # Scratch config and state for the agent
 AGENT_DIR=$T/agent
@@ -109,8 +110,67 @@ curl_postj action.php "action=settings.write&mirror-release-results-checkbox=1" 
 agent --once || test_fails "unrelease --once failed"
 [ "`mirror_db 'SELECT racerid FROM Awards'`" = 0 ] || test_fails "unrelease did not blank Awards.racerid"
 
+# --- Photos: new and changed files go over, once ---
+VP=$T/venue-photos
+rm -rf "$VP"; mkdir -p "$VP/racers/0-cropped" "$VP/cars"
+php -r 'foreach (array_slice($argv, 1) as $f) { $im = imagecreatetruecolor(8, 8); imagejpeg($im, $f); }' \
+    "$VP/racers/x.jpg" "$VP/racers/0-cropped/x.jpg" "$VP/cars/c.jpg"
+echo "not a photo of ours" > "$T/outside.jpg"
+ln -s "$T/outside.jpg" "$VP/racers/link.jpg"     # points out of the photo directory
+venue_db "UPDATE RaceInfo SET itemvalue = '$VP/racers' WHERE itemkey = 'photo-directory';
+          UPDATE RaceInfo SET itemvalue = '$VP/cars' WHERE itemkey = 'car-photo-directory';
+          UPDATE RegistrationInfo SET imagefile = '$VP/racers/x.jpg', carphoto = '$VP/cars/c.jpg'
+            WHERE racerid = 1"
+agent --once || test_fails "photo --once failed"
+[ "`agent --status | jq .photos_sent`" = 3 ] || test_fails "expected 3 photos sent, got `agent --status | jq .photos_sent`"
+mirror_photo_ctype() {
+    curl -s -o /dev/null -w '%{http_code} %{content_type}' "$MIRROR_URL/photo.php/$1"
+}
+[ "`mirror_photo_ctype head/racer/1/cropped`" = "200 image/jpeg" ] \
+    || test_fails "mirror racer photo: `mirror_photo_ctype head/racer/1/cropped`"
+[ "`mirror_photo_ctype car/racer/1`" = "200 image/jpeg" ] \
+    || test_fails "mirror car photo: `mirror_photo_ctype car/racer/1`"
+[ ! -e "$T/mirror/racers/link.jpg" ] || test_fails "a symlink out of the photo directory was uploaded"
+cmp "$VP/racers/0-cropped/x.jpg" "$T/mirror/racers/0-cropped/x.jpg" || test_fails "uploaded photo differs"
+
+agent --once || test_fails "idle photo --once failed"
+[ "`agent --status | jq .photos_sent`" = 0 ] || test_fails "idle round sent photos"
+
+# A changed file is sent again
+sleep 1
+php -r '$im = imagecreatetruecolor(16, 16); imagejpeg($im, $argv[1]);' "$VP/racers/0-cropped/x.jpg"
+agent --once || test_fails "changed photo --once failed"
+[ "`agent --status | jq .photos_sent`" = 1 ] || test_fails "changed photo not resent"
+cmp "$VP/racers/0-cropped/x.jpg" "$T/mirror/racers/0-cropped/x.jpg" || test_fails "changed photo not updated"
+
+# A failed upload fails the round and isn't recorded
+sleep 1
+php -r '$im = imagecreatetruecolor(24, 24); imagejpeg($im, $argv[1]);' "$VP/cars/c.jpg"
+if php "$AGENT" --config "$AGENT_DIR/bad.conf" --once; then
+    test_fails "photo upload with a wrong token should fail"
+fi
+agent --once || test_fails "photo --once after failure failed"
+[ "`agent --status | jq .photos_sent`" = 1 ] || test_fails "failed photo not retried"
+
+# The photo endpoint refuses paths that escape the photo directory (and needs the token)
+photo_post() {  # $1 = kind, $2 = relpath
+    curl -s -H "X-Derby-Mirror-Token: $MIRROR_TOKEN" \
+         -F "action=mirror.photo" -F "kind=$1" -F "relpath=$2" -F "file=@$VP/cars/c.jpg;type=image/jpeg" \
+         "$MIRROR_URL/action.php"
+}
+photo_post racers ../evil.jpg | check_jfailure
+photo_post racers 0-cropped/../../evil.jpg | check_jfailure
+photo_post racers /tmp/evil-abs.jpg | check_jfailure
+photo_post racers "" | check_jfailure
+photo_post bogus x.jpg | check_jfailure
+curl -s -H "X-Derby-Mirror-Token: wrong" -F action=mirror.photo -F kind=racers -F relpath=w.jpg \
+     -F "file=@$VP/cars/c.jpg" "$MIRROR_URL/action.php" | check_jfailure
+[ ! -e "$T/mirror/evil.jpg" ] && [ ! -e "$T/evil.jpg" ] && [ ! -e /tmp/evil-abs.jpg ] \
+    && [ ! -e "$T/mirror/racers/w.jpg" ] || test_fails "a refused photo was written"
+photo_post cars ok/new.jpg | check_jsuccess
+[ -f "$T/mirror/cars/ok/new.jpg" ] || test_fails "photo in a new subdirectory not written"
+
 # --- Votes come back from the mirror ---
-venue_db() { sqlite3 -cmd '.timeout 5' "$T/venue/derbynet.sqlite3" "$1"; }
 VOTER_JAR=$AGENT_DIR/voter.cookies
 rm -f "$VOTER_JAR"
 mirror_vote() {  # $1 = awardid, $2 = JSON list of racerids
