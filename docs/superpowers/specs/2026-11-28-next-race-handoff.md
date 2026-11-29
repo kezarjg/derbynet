@@ -40,8 +40,21 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 
 ## Venue network
 
-- **Router:** a GL.iNet GL-AR750. The user owns two of them (see below), and
-  which one goes to the venue isn't decided yet.
+- **Router:** the **PortableNet GL-AR750** (decided 2026-11-29). It becomes
+  dedicated derby hardware. The travel unit stays for travel. See below for
+  how to tell them apart.
+- **Proposed setup (Claude's proposal, not yet agreed):** flash vanilla OpenWrt
+  24.10.5 and rebuild from the travel unit's tested recipe
+  (`infrastructure/shared/configs/openwrt-travel-router/README.md`): travelmate
+  for the school Wi-Fi, a USB hotspot fallback, 5 GHz AP disabled and SSH on
+  port 2222. Give it its own hostname, SSID and LAN subnet (for example
+  `172.20.102.0/24`) so it can't be confused with the travel unit. Keep its
+  config snapshots in the infrastructure repo alongside the travel unit's.
+- **First contact (Claude's proposal):** `jgk-laptop-travel` is online on
+  kezarnet and advertises `192.168.1.0/24` as a subnet router. If that laptop
+  joins `PortableNet-5G`, Claude can reach the router's LAN over the tailnet,
+  as long as the router's LAN is `192.168.1.0/24`, or the laptop's advertised
+  route is changed to match it and approved on Headscale.
 - **Load:** about 6–12 devices: the venue PC, 1–2 coordinator laptops, onn
   sticks, and maybe a check-in laptop. Parents use their own phone data to
   reach the Swarm mirror and never join this network.
