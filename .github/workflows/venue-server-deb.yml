@@ -114,12 +114,15 @@ jobs:
             --notes "derbynet-server $VERSION built from $BUILD_REF at $FULL_SHA. Install on the venue PC with \`sudo derby-update\` (or \`sudo derby-update --version $TAG\`)." \
             "$kind"
 
-      - name: Keep only the newest 10 venue releases
+      - name: Keep the newest 10 venue releases and the newest 10 test builds
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("venue-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+          # Full releases and pre-releases are pruned separately, and the
+          # current "latest" is never deleted, so test builds can't push out
+          # the release that derby-update installs.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt,isPrerelease,isLatest \
+            --jq '[.[] | select(.tagName | startswith("venue-"))] | (map(select(.isPrerelease | not)), map(select(.isPrerelease))) | sort_by(.createdAt) | reverse | .[10:] | .[] | select(.isLatest | not) | .tagName' \
           | while read -r tag; do
               echo "deleting old release $tag"
               gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag

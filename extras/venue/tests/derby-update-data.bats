@@ -90,3 +90,51 @@ setup() {
   [ "$(cat "$LIB/file.txt")" = "original" ]
   [ "$(ls "$DERBY_BACKUP_DIR"/derbynet-*.tar.gz | wc -l)" -eq 2 ]
 }
+
+@test "backup tarball holds only the data directories, never ./ or their parents" {
+  echo x > "$LIB/file.txt"
+  run backup_data
+  [ "$status" -eq 0 ]
+  ! tar -tzf "$output" | grep -qxE '\./?'
+  # every entry lives under one of the data directories
+  while read -r entry; do
+    entry="/${entry#./}"
+    ok=0
+    for d in $DERBY_DATA_DIRS; do
+      case "$entry" in "$d"|"$d"/*) ok=1;; esac
+    done
+    [ "$ok" -eq 1 ] || { echo "unexpected entry: $entry"; false; }
+  done < <(tar -tzf "$output")
+}
+
+@test "backup keeps each database's mode" {
+  mkdir -p "$LIB/race"
+  sqlite3 "$LIB/race/derbynet.sqlite3" "create table t(i int);"
+  chmod 0666 "$LIB/race/derbynet.sqlite3"
+  run backup_data
+  x="$BATS_TEST_TMPDIR/x"; mkdir -p "$x"
+  tar -xpzf "$output" -C "$x"   # -p: as root (a real restore) modes are kept by default
+  [ "$(stat -c %a "$x${LIB}/race/derbynet.sqlite3")" = "666" ]
+}
+
+@test "backup_data fails when a database cannot be copied" {
+  mkdir -p "$LIB/race"
+  sqlite3 "$LIB/race/derbynet.sqlite3" "create table t(i int);"
+  stub sqlite3 'exit 1'
+  run backup_data
+  [ "$status" -ne 0 ]
+  [ -z "$(ls -A "$DERBY_BACKUP_DIR" 2>/dev/null)" ]
+}
+
+@test "cmd_restore does not overwrite data when the safety backup fails" {
+  echo original > "$LIB/file.txt"
+  mkdir -p "$LIB/race"; /usr/bin/sqlite3 "$LIB/race/derbynet.sqlite3" "create table t(i int);"
+  backup="$(backup_data)"
+  echo changed > "$LIB/file.txt"
+  stub curl 'exit 7'
+  stub systemctl 'exit 0'
+  stub sqlite3 'exit 1'
+  run cmd_restore "$backup"
+  [ "$status" -eq 6 ]
+  [ "$(cat "$LIB/file.txt")" = "changed" ]
+}

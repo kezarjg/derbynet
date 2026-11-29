@@ -82,24 +82,38 @@ prune() {
 
 # backup_data: tarball of the data directories, with every SQLite database
 # copied through sqlite3's online backup so the copy is consistent even while
-# the server is using it.  Prints the tarball path.
+# the server is using it.  The archive holds only the data directories (by
+# path, never "./" or their parents), so extracting it at / can't touch the
+# permissions of / or any parent directory.  Prints the tarball path; on any
+# failure removes the partial archive and returns 1.
 backup_data() {
-  local stage out dir db
-  mkdir -p "$DERBY_BACKUP_DIR"
-  out="$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S).tar.gz"
-  stage="$(mktemp -d)"
+  local stage out dir db members=()
+  mkdir -p "$DERBY_BACKUP_DIR" || return 1
+  out="$(mktemp "$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S)-XXXX.tar.gz")" || return 1
+  stage="$(mktemp -d)" || return 1
   for dir in $DERBY_DATA_DIRS; do
     [ -d "$dir" ] || continue
-    mkdir -p "$stage$dir"
-    cp -a "$dir/." "$stage$dir/"
+    if ! { mkdir -p "$stage$dir" && cp -a "$dir/." "$stage$dir/"; }; then
+      rm -rf "$stage" "$out"; return 1
+    fi
     find "$stage$dir" -type f \( -name '*-wal' -o -name '*-shm' -o -name '*-journal' \) -delete
     while IFS= read -r -d '' db; do
-      rm -f "$stage$db"
-      sqlite3 "$db" ".backup '$stage$db'"
+      if ! sqlite3 "$db" ".backup '$stage$db.new'" || ! mv -f "$stage$db.new" "$stage$db"; then
+        echo "derby-update: could not back up database $db" >&2
+        rm -rf "$stage" "$out"; return 1
+      fi
+      # keep the live file's owner (www-data) and mode, or a restore leaves
+      # DerbyNet with a read-only database; chown only works as root
+      chown --reference="$db" "$stage$db" 2>/dev/null || true
+      chmod --reference="$db" "$stage$db"
     done < <(find "$dir" -type f \( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) -print0)
+    members+=("${dir#/}")
   done
-  tar -czf "$out" -C "$stage" .
+  if ! tar -czf "$out" -C "$stage" -- "${members[@]}"; then
+    rm -rf "$stage" "$out"; return 1
+  fi
   rm -rf "$stage"
+  chmod 0600 "$out"
   prune "$DERBY_BACKUP_DIR" 'derbynet-*.tar.gz' 20
   echo "$out"
 }
@@ -113,8 +127,14 @@ cmd_restore() {
     return 2
   fi
   refuse_if_racing || return 3
-  echo "safety backup: $(backup_data)"
-  tar -xzf "$file" -C /
+  local safety
+  if ! safety="$(backup_data)"; then
+    echo "derby-update: safety backup failed; not restoring" >&2
+    return 6
+  fi
+  echo "safety backup: $safety"
+  # --no-overwrite-dir: never change the mode/owner of directories that exist
+  tar -xzf "$file" -C / --no-overwrite-dir
   systemctl restart 'php*-fpm.service' || true
   echo "restored $file"
 }
@@ -183,7 +203,13 @@ cmd_update() {
     rm -rf "$tmp"
     return 0
   fi
-  echo "backup: $(backup_data)"
+  local backup
+  if ! backup="$(backup_data)"; then
+    echo "derby-update: backup failed; not updating" >&2
+    rm -rf "$tmp"
+    return 6
+  fi
+  echo "backup: $backup"
   mkdir -p "$DERBY_CACHE_DIR"
   cached="$DERBY_CACHE_DIR/derbynet-server_${new}_all.deb"
   cp "$deb" "$cached"

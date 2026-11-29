@@ -15,7 +15,7 @@ derbynet.org. Design:
 - **For a test build of any branch**, go to Actions → venue-server-deb → Run
   workflow → `ref`. That gives a pre-release, which you install with
   `derby-update --version <tag>`.
-- The newest 10 `venue-*` releases are kept.
+- The newest 10 full releases and the newest 10 test builds are kept, and the current *latest* is never deleted.
 
 ## First install (fresh Debian 13)
 

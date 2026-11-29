@@ -104,3 +104,16 @@ installed() { echo -n "$1" > "$BATS_TEST_TMPDIR/installed"; }
   [[ "$output" == *"no earlier version cached"* ]]
   [ ! -f "$BATS_TEST_TMPDIR/apt.log" ]
 }
+
+@test "cmd_update stops without installing when the backup fails" {
+  installed 11.0-1866+kezar.ab12cd3
+  publish_fixture 11.0-1867+kezar.cd34ef5
+  mkdir -p "$BATS_TEST_TMPDIR/data/lib/race"
+  sqlite3 "$BATS_TEST_TMPDIR/data/lib/race/derbynet.sqlite3" "create table t(i int);"
+  stub_curl_venue
+  stub sqlite3 'exit 1'
+  run cmd_update latest
+  [ "$status" -eq 6 ]
+  [[ "$output" == *"backup failed"* ]]
+  [ ! -f "$BATS_TEST_TMPDIR/apt.log" ]
+}

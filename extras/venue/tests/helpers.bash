@@ -19,6 +19,7 @@ setup_common() {
 stub() {
   printf '#!/bin/bash\n%s\n' "$2" > "$BATS_TEST_TMPDIR/bin/$1"
   chmod +x "$BATS_TEST_TMPDIR/bin/$1"
+  hash -r   # forget cached paths, so a stub made after a real call still wins
 }
 
 # curl stub that serves files from $FIXTURES by URL basename; exits 22 if absent.
