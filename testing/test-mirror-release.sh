@@ -87,6 +87,13 @@ put "$PAYLOAD_AWARDS" | check_jsuccess
 [ "`mirror_db 'SELECT racerid FROM Awards WHERE awardid = 1'`" = 0 ] \
     || test_fails "mirror's unreleased value not honored"
 
+# A raceinfo-only push that unreleases must blank already-stored winners
+put "{\"raceinfo\":{\"mirror-release-results\":\"1\"},${PAYLOAD_AWARDS#\{}" | check_jsuccess
+[ "`mirror_db 'SELECT racerid FROM Awards WHERE awardid = 1'`" = 7 ] || test_fails "setup: released winner not stored"
+put '{"raceinfo":{"mirror-release-results":"0"}}' | check_jsuccess
+[ "`mirror_db 'SELECT COUNT(*) FROM Awards WHERE racerid <> 0'`" = 0 ] \
+    || test_fails "raceinfo-only unrelease left winners in Awards"
+
 # --- Mirror: no winner names through queries while unreleased ---
 mirror_db "INSERT OR REPLACE INTO RaceInfo(itemkey, itemvalue) VALUES ('current_award_key', 'award-1'), ('reveal_current_award', '1')"
 curl_getj "action.php?query=award.current" | grep -q "Winnerson" && test_fails "award.current leaks winner"

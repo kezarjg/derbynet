@@ -164,6 +164,12 @@ if (!mirror_token_ok()) {
           }
         }
 
+        // Whatever tables this payload carried, stored winners are blanked
+        // while results are unreleased.
+        if (!$released) {
+          $db->exec('UPDATE Awards SET racerid = 0 WHERE racerid <> 0');
+        }
+
         $db->commit();
         json_success();
         json_out('replaced', $replaced);
