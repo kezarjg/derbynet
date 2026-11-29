@@ -8,6 +8,7 @@
 # - the server comes from the fork's releases, via derby-update
 # - an apt pin stops derbynet.org's derbynet-server from ever replacing it
 # - /etc/derbynet.conf points the timer at the local server, headless
+# - derbynet-timer.service runs it at boot (the packages don't ship a unit)
 #
 # The Timer password is NOT set here; add it after running DerbyNet's setup.
 
@@ -15,6 +16,7 @@ DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/re
 DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
 DERBY_ETC="${DERBY_ETC:-/etc}"
 DERBY_KEYRINGS="${DERBY_KEYRINGS:-/usr/share/keyrings}"
+DERBY_SYSTEMD="${DERBY_SYSTEMD:-/etc/systemd/system}"
 
 UPSTREAM_KEY_URL="https://derbynet.org/debian/derbynet.gpg"
 UPSTREAM_SOURCE="deb [arch=all signed-by=/usr/share/keyrings/derbynet-archive-keyring.gpg] https://derbynet.org/debian stable main"
@@ -62,6 +64,31 @@ TIMER_ARGS="\$TIMER_ARGS -x"
 EOF
 }
 
+# write_timer_service: systemd unit for the packaged timer launcher.  Runs as
+# the unprivileged derbytimer user, which needs dialout for the USB serial
+# timer.  The jar writes its logs to the working directory.
+write_timer_service() {
+  mkdir -p "$DERBY_SYSTEMD"
+  cat > "$DERBY_SYSTEMD/derbynet-timer.service" <<'UNIT'
+[Unit]
+Description=DerbyNet timer (derby-timer.jar, headless)
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+User=derbytimer
+SupplementaryGroups=dialout
+StateDirectory=derbynet-timer
+WorkingDirectory=/var/lib/derbynet-timer
+ExecStart=/usr/share/derbynet/scripts/derby-timer.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
 main() {
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
@@ -75,7 +102,11 @@ main() {
   chmod 0755 "$DERBY_SBIN/derby-update"
   "$DERBY_SBIN/derby-update"
   write_timer_conf
-  systemctl restart derbynet-timer 2>/dev/null || true
+  id derbytimer >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --groups dialout derbytimer
+  write_timer_service
+  systemctl daemon-reload
+  systemctl enable derbynet-timer
+  systemctl restart derbynet-timer
   "$DERBY_SBIN/derby-update" --status
 }
 

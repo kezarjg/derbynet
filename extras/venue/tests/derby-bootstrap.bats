@@ -6,6 +6,7 @@ setup() {
   setup_common
   export DERBY_ETC="$BATS_TEST_TMPDIR/etc"
   export DERBY_KEYRINGS="$BATS_TEST_TMPDIR/keyrings"
+  export DERBY_SYSTEMD="$BATS_TEST_TMPDIR/systemd"
   source "$BATS_TEST_DIRNAME/../derby-bootstrap"
 }
 
@@ -61,4 +62,17 @@ setup() {
   before="$(sha256sum < "$f")"
   write_timer_conf
   [ "$(sha256sum < "$f")" = "$before" ]
+}
+
+@test "write_timer_service runs the packaged launcher as derbytimer, restarting on failure" {
+  export DERBY_SYSTEMD="$BATS_TEST_TMPDIR/systemd"
+  write_timer_service
+  f="$DERBY_SYSTEMD/derbynet-timer.service"
+  grep -qx 'ExecStart=/usr/share/derbynet/scripts/derby-timer.sh' "$f"
+  grep -qx 'User=derbytimer' "$f"
+  grep -qx 'SupplementaryGroups=dialout' "$f"
+  grep -qx 'Restart=always' "$f"
+  grep -qx 'StateDirectory=derbynet-timer' "$f"
+  grep -qx 'WorkingDirectory=/var/lib/derbynet-timer' "$f"
+  grep -qx 'WantedBy=multi-user.target' "$f"
 }
