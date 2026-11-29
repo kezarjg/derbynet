@@ -2,7 +2,7 @@
 
 Date: 2026-11-28
 Branch: `feature/venue-mirror` (design docs only, no code yet)
-Last updated: 2026-11-29
+Last updated: 2026-11-29 (evening)
 
 ## Designs awaiting approval
 
@@ -19,11 +19,12 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 
 ## Agreed order of work
 
-1. The permission fix for `query.ballot.results` and `query.award.list`. This
-   is a separate small change and a good upstream candidate.
-2. Build DerbyNet on the venue PC: the server as a `.deb` from the fork, the
-   timer from the official apt package.
-3. Implement the mirror.
+1. ~~The permission fix~~ **done 2026-11-29:** fork PR #2, live on the venue
+   PC. Upstream issue drafted (`~/uploads/derbynet-upstream-issue.md`); the
+   user posts it.
+2. ~~Build DerbyNet on the venue PC~~ **done 2026-11-29:** see "DerbyNet on
+   the venue PC".
+3. **Next:** implement the mirror (the design is awaiting approval).
 4. Implement the replay recorder.
 5. Brainstorm the onn Google TV kiosk app (auto-launch, auto-connect, driven
    from the coordinator's station).
@@ -57,7 +58,7 @@ All records are in the infrastructure repo, branch `derby-router`:
 - Installed by `derby-bootstrap` from the fork's GitHub releases (design
   `2026-11-29-venue-build-and-update-design.md`, code on branch
   `feature/venue-deploy` in `extras/venue/`, README `extras/venue/README.md`).
-- Server `derbynet-server` 11.0-1875+kezar.a9498b9 (includes the review fixes for restore and backup). Timer `derbynet-timer`
+- Server `derbynet-server` 11.0-1880+kezar.88e9545 (the restore/backup review fixes, the permission fix, and setup files kept across installs). Timer `derbynet-timer`
   11.0-1859 from derbynet.org. The apt pin was verified: derbynet.org's server
   sits at priority -1.
 - `derbynet-timer.service` (user `derbytimer`, dialout) is enabled. It retries
@@ -77,6 +78,16 @@ All records are in the infrastructure repo, branch `derby-router`:
   choose the existing `2027/Pack166` event, set new role passwords, and add the Timer password to `/etc/derbynet.conf` if one is set.
 - To release a build: merge into `venue` and push. On the box, run
   `sudo derby-update`.
+
+## Upstream contributions (2026-11-29)
+
+- **Debian `prerm` deleted the user's setup on every upgrade:** upstream PR
+  opened by the user from `fix/debian-prerm-keep-setup-on-upgrade`.
+  `derby-update` already works around it (fork PR #3, `install_deb` keeps
+  `config-database.inc` and `config-roles.inc`).
+- Vote/award permission issue: text in `~/uploads/derbynet-upstream-issue.md`.
+- Small extra, not reported: `ant dist.debian` silently makes no `.deb` when
+  the git branch name contains `/` (`ar` writes into a missing directory).
 
 ## Hardware decided
 
