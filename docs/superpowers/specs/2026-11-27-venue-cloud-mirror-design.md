@@ -1,7 +1,7 @@
 # Venue server with live cloud mirror — design
 
 Date: 2026-11-27
-Status: draft, awaiting approval (updated 2026-11-29: mirror on K3s, SQLite)
+Status: draft, awaiting approval (walked through with the user 2026-11-29; decisions recorded below)
 
 ## Why
 
@@ -24,9 +24,11 @@ there.
 
 - Racing (timer, replay, check-in, coordinator, room displays) keeps working
   with no internet at the venue.
-- Parents open a public URL on the mirror and see racers, car photos, the
-  schedule, heat results and standings **within a few seconds** of the venue
-  displays.
+- Parents open **`derbynet.scoutbarn.org`** (last year's address) and see
+  racers, racer and car photos, the schedule and heat results **within a few
+  seconds** of the venue displays.
+- Standings and award winners stay hidden on the mirror until the coordinator
+  releases them after the awards ceremony (see **Releasing results**).
 - Parents can vote on the mirror on race day. The venue tallies votes and
   presents the awards.
 - When the internet drops and comes back, the mirror catches up and votes reach
@@ -40,7 +42,8 @@ there.
   timer.
 - Contributing this upstream (it may happen later, but it doesn't shape this
   design).
-- Showing award winners on the mirror. Awards are presented in the room.
+- Showing standings or award winners on the mirror **before** the coordinator
+  releases them. Awards are presented in the room first.
 - Fixing DerbyNet's public read access to vote counts and award winners. That's
   a separate fix (see **Depends on**).
 
@@ -113,8 +116,11 @@ The user chose **B**.
    mirror agent (runs at the venue, outbound HTTPS only)
 ```
 
-1. **Mirror agent (venue).** A small long-running process at the venue. Every
-   ~2 seconds it:
+1. **Mirror agent (venue).** A small long-running service on the venue PC. It
+   lives in the fork (`extras/venue/`), is installed as a systemd service by
+   `derby-bootstrap`, and is kept current by `derby-update`. It reads the venue
+   database directly and read-only, so it adds no load to DerbyNet's web server.
+   Every ~2 seconds it:
    - Computes a cheap signature (row count, max id, content hash) for each
      mirrored table, then sends the **complete contents of each table whose
      signature changed** to the mirror endpoint.
@@ -136,14 +142,18 @@ The user chose **B**.
    already has. Voting happens only on the mirror, so nothing at the venue
    conflicts with it. The venue's own vote page is disabled or redirects to the
    mirror URL.
+   **Voting is open to anyone with the link (decided 2026-11-29).** No ballot
+   password is used, so repeat voting from another browser or private window is
+   possible and accepted. (`ballot_password` is still mirrored, so it could be
+   turned on later without code changes.) One voter is one PHP session.
 5. **Vote resets (venue → mirror).** Deletions start at the venue and are pushed
    down to the mirror:
    - When judges take an award off the ballot, the mirror endpoint deletes the
      mirror's votes for any award that's no longer in the pushed
      `BallotAwards`.
-   - An explicit **"clear all votes"** command from the venue (for example after
-     a rehearsal) clears votes on both sides, in this order: mirror first, then
-     the venue.
+   - An explicit **"clear all votes"** command on the venue PC (a command next
+     to `derby-update`, for example after a rehearsal) clears votes on both
+     sides, in this order: mirror first, then the venue.
    - As a backstop, the venue counts only votes for awards currently in
      `BallotAwards`.
 
@@ -151,18 +161,41 @@ The user chose **B**.
 
 `Classes`, `Ranks`, `Partitions`, `ConstituentClasses`, `RegistrationInfo`,
 `Rounds`, `Roster`, `RaceChart`, `AwardTypes`, `Awards` (with **`racerid`
-always blanked** so winners never reach the mirror), `BallotAwards`, and a
+blanked unless results are released**, see below), `BallotAwards`, and a
 **selected allowlist of `RaceInfo` keys**: what parent pages need (current
 round/heat, scoring and display settings, `balloting`, `ballot_password`), not
 venue-only settings such as photo directories or timer configuration.
 
 ### Locking down the mirror
 
-- The mirror runs in a "mirror mode" setting. In mirror mode, every write
-  action except `vote.cast`, the ballot password check, and the mirror endpoint
-  is refused, and coordinator/admin pages are unavailable.
-- The mirror endpoint and vote export require a shared secret (a token in a
-  header) configured on both sides. They're never open to the public.
+- The mirror runs in a **mirror mode** setting (in the mirror's own config, not
+  synced). It's enforced centrally in `action.php`, so a new DerbyNet action
+  can't slip past it. In mirror mode, every write action is refused except
+  `vote.cast` and the mirror endpoints. **Role logins are refused too, and
+  coordinator/admin pages are unavailable,** so nobody can log in on the mirror,
+  even with a valid password. Parents see what DerbyNet allows a visitor who
+  isn't logged in.
+- The mirror endpoint and vote export require a **shared secret** (a token in a
+  header). It's stored on the venue PC (root-only) and as a sops-encrypted K3s
+  Secret in the infrastructure repo. They're never open to the public.
+- The venue PC never runs in mirror mode. It's the same code with the setting
+  off.
+
+### Releasing results (decided 2026-11-29)
+
+- DerbyNet doesn't record which awards have been presented, so release is a
+  **manual switch at the venue**: a checkbox on DerbyNet's settings page,
+  **"Release standings and award winners to the mirror"**. It's stored as a
+  venue RaceInfo key that is mirrored, and it's **off by default** for each new
+  event.
+- **Off:** the agent blanks `Awards.racerid` before pushing, and mirror-mode
+  visitors don't get standings. DerbyNet keeps standings behind
+  `VIEW_AWARDS_PERMISSION`, which the anonymous role doesn't have.
+- **On:** the agent pushes winners as they are, and the mirror grants visitors
+  standings, so parents can see the leaderboard and who won what.
+- **Unticking it** hides both again within a sync round.
+- The coordinator ticks it from a laptop after the awards ceremony. No command
+  line is needed.
 
 ### Offline and recovery
 
@@ -176,6 +209,29 @@ venue-only settings such as photo directories or timer configuration.
 - Voting open/closed is controlled at the venue and reaches the mirror through
   the `balloting` RaceInfo key. Votes cast in the seconds after closing but
   before the change syncs are accepted. That's an acceptable edge.
+
+## Running the mirror on K3s (decided 2026-11-29)
+
+- **Image:** the GitHub Actions workflow that builds the venue `.deb`
+  (`.github/workflows/venue-server-deb.yml`) also builds a mirror image from
+  the fork's `installer/docker/Dockerfile`. It publishes it as
+  `ghcr.io/kezarjg/derbynet-mirror:<same version/tag as the .deb>`, so the
+  venue and the mirror always run identical code. The image is public, like the
+  fork, and holds no secrets. The cluster already pulls from ghcr.io.
+- **Deployment:** it replaces the current `slate-hill/configs/k3s/apps/derbynet/`
+  deployment (upstream image `jeffpiazza/derbynet_server:v11.0`, scaled to 0).
+  It runs exactly **one replica** with the `Recreate` strategy, so two pods
+  never write the same SQLite file. Mirror mode is on, and the shared secret
+  comes from a sops-encrypted Secret.
+- **Storage:** the existing `derbynet-data` PVC (NFS `nfs-data-10g-sh3`), in a
+  new `mirror/` subfolder holding the database, photos and PHP sessions. Last
+  year's events on the volume are left untouched.
+- **Address:** `derbynet.scoutbarn.org`. The IngressRoute already exists, and
+  the Let's Encrypt certificate is valid and auto-renews (checked 2026-11-29:
+  valid to 2027-01-21). The site returns 503 only because the deployment is
+  scaled to 0.
+- **When it runs:** scaled up before race day and down afterwards. It's one
+  command, which Claude or the user can run.
 
 ## Databases
 
@@ -201,23 +257,28 @@ venue-only settings such as photo directories or timer configuration.
   `installer/docker/Dockerfile`, not upstream's `derbynet_server:v11.0`.
 
 - **A separate fix: permission checks on `query.ballot.results` and
-  `query.award.list`.** Today neither checks permissions, so anyone who can
-  reach a DerbyNet server can read live vote counts with racer names, and award
-  winners once they're assigned. That's true of any internet-facing DerbyNet,
-  last year's hosted setup included, not just this mirror. It's being handled
-  as its own change, and it's a good candidate for upstream. Until it lands, the
-  mirror would expose live vote counts (winners are covered by the blanking
-  above). It should land before the mirror is used at a race.
+  `query.award.list`.** **Done 2026-11-29:** fork PR #2, live on the venue PC,
+  upstream issue drafted. Before it, neither query checked permissions, so
+  anyone who could reach a DerbyNet server could read live vote counts with
+  racer names, and award winners once they were assigned. Now
+  `ballot.results` needs judging permission, and `award.list` needs judging,
+  edit-awards or assign-racer-image permission.
 - Because those queries will need judge or coordinator permission, and mirror
   mode refuses admin logins, the mirror shows no vote counts at all. Votes are
   tallied at the venue.
 
 ## Calls made by Claude (not discussed with the user)
 
-- Winners never reach the mirror: the agent blanks `Awards.racerid` before
-  pushing. DerbyNet doesn't record which awards have been presented (only the
-  one currently on screen, `current_award_key`), so "release after
-  presentation" has nothing to check against.
+- (Superseded 2026-11-29.) Winners used to be always blanked. Now they're
+  blanked until the coordinator ticks the release switch, which the user
+  decided.
+- The release switch is a settings-page checkbox (not a command), so it can be
+  used from the coordinator laptop.
+- "Clear all votes" is a command on the venue PC, not a button.
+- The agent lives in `extras/venue/`, is installed by `derby-bootstrap`,
+  updated by `derby-update`, and reads the venue SQLite read-only.
+- The mirror image is published to ghcr.io, and its data lives in a `mirror/`
+  subfolder of the existing PVC.
 
 - The mirror endpoint replaces whole tables rather than tracking row-level
   changes. Tables are small, and this avoids adding change tracking to DerbyNet.
@@ -235,11 +296,20 @@ venue-only settings such as photo directories or timer configuration.
 
 ## Left to the builder
 
-- The agent's language and packaging (PHP CLI fits the codebase; Python fits
-  the headless-camera tooling) and how it runs (systemd service, like
-  `derbynet-camera.service`).
+- The agent's language (PHP CLI fits the codebase and can reuse DerbyNet's
+  includes; Python fits the other venue tooling). It's packaged as a systemd
+  service installed by `derby-bootstrap`.
 - The exact table signature method and the wire format for the mirror endpoint.
-- The exact `RaceInfo` allowlist, built by checking what parent pages read.
-- How mirror mode is configured and enforced in `action.php`.
+- The exact `RaceInfo` allowlist, built by checking what parent pages read. It
+  must include the release-switch key.
+- How mirror mode is configured (an env var or a config file) and the
+  mechanics of the central check in `action.php`.
+- How the mirror grants `VIEW_AWARDS_PERMISSION` to visitors only while results
+  are released.
+- The name of the release-switch RaceInfo key, and where the checkbox sits on
+  the settings page.
+- The name and form of the "clear all votes" command.
 - How photos are transferred (reusing the snapshot's hex encoding or a separate
   upload).
+- How the workflow builds and pushes the image (job layout, ghcr login with
+  `GITHUB_TOKEN` and `packages: write`).
