@@ -40,6 +40,9 @@ jobs:
   build:
     needs: test
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      full_sha: ${{ steps.version.outputs.full_sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -127,3 +130,36 @@ jobs:
               echo "deleting old release $tag"
               gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
             done
+
+  # Build the read-only mirror image (served from K3s) from the exact commit
+  # the .deb was built from.  A manual run pushes only the release-tag image;
+  # a push to `venue` also moves :venue-latest.
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.build.outputs.full_sha }}
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the mirror image
+        env:
+          TAG: ${{ needs.build.outputs.tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          image=ghcr.io/kezarjg/derbynet-mirror
+          docker build -f installer/docker/Dockerfile -t "$image:$TAG" .
+          docker push "$image:$TAG"
+          if [ "$EVENT" = "push" ]; then
+            docker tag "$image:$TAG" "$image:venue-latest"
+            docker push "$image:venue-latest"
+          fi
