@@ -99,6 +99,18 @@ if (!mirror_token_ok()) {
       try {
         $db->beginTransaction();
 
+        $raceinfo = isset($payload['raceinfo']) && is_array($payload['raceinfo']) ? $payload['raceinfo'] : array();
+        // Winners are blanked unless results are released, whether by this
+        // payload or already on the mirror.  The venue blanks too; the mirror
+        // doesn't rely on that.
+        if (array_key_exists('mirror-release-results', $raceinfo)) {
+          // Same truthiness as read_raceinfo_boolean, which the standings
+          // gate uses once the value is stored.
+          $released = $raceinfo['mirror-release-results'] ? true : false;
+        } else {
+          $released = mirror_results_released();
+        }
+
         $tables = isset($payload['tables']) && is_array($payload['tables']) ? $payload['tables'] : array();
         foreach ($tables as $t) {
           $table = isset($t['table']) ? $t['table'] : '';
@@ -125,6 +137,9 @@ if (!mirror_token_ok()) {
               $values = array();
               foreach ($use as $pos => $name) {
                 $v = isset($row[$pos]) ? $row[$pos] : null;
+                if ($table == 'Awards' && $name == 'racerid' && !$released) {
+                  $v = 0;
+                }
                 if ($table == 'RegistrationInfo' && $name == 'imagefile') {
                   $v = mirror_rewrite_photo_path($v, $venue_racers, $mirror_racers);
                 } else if ($table == 'RegistrationInfo' && $name == 'carphoto') {
@@ -143,7 +158,6 @@ if (!mirror_token_ok()) {
           }
         }
 
-        $raceinfo = isset($payload['raceinfo']) && is_array($payload['raceinfo']) ? $payload['raceinfo'] : array();
         foreach ($raceinfo as $key => $value) {
           if (in_array($key, MIRROR_RACEINFO_KEYS, true)) {
             write_raceinfo($key, $value);

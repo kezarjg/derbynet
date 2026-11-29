@@ -52,6 +52,7 @@ if (have_permission(SET_UP_PERMISSION)) {
     'lane-colors' => array('setting' => 'lane-colors'),
     'log-dir' => array('setting' => 'logs-directory'),
     'max-runs-per-car' => array('setting' => 'max-runs-per-car', 'type' => 'int'),
+    'mirror-release-results' => array('setting' => 'mirror-release-results', 'type' => 'checkbox'),
     'n-den-trophies' => array('setting' => 'n-den-trophies', 'type' => 'int'),
     'n-lanes' => array('setting' => 'lane_count', 'type' => 'int'),
     'n-pack-trophies' => array('setting' => 'n-pack-trophies', 'type' => 'int'),

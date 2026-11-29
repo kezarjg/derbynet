@@ -253,6 +253,12 @@ if (read_raceinfo('max-runs-per-car', 0) != 0) {
         <label>At most one trophy per racer?</label>
       </p>
       <p>
+        <input id="mirror-release-results" name="mirror-release-results" class="not-mobile"
+                type="checkbox"<?php
+                    if (read_raceinfo_boolean('mirror-release-results')) echo ' checked="checked"';?>/>
+        <label>Release standings and award winners to the mirror</label>
+      </p>
+      <p>
         <input id="use-xbs" name="use-xbs" class="not-mobile"
                 type="checkbox"<?php if ($use_xbs) echo ' checked="checked"';?>/>
         <label>Offer "Exclusively By Scout" award?</label>
