@@ -161,21 +161,25 @@ agent --once || test_fails "photo --once after fixing the directory failed"
 jq -e 'has("cars:d.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fails "d.jpg not recorded after upload"
 [ -f "$T/mirror/cars/d.jpg" ] || test_fails "d.jpg not on the mirror"
 
-# One poison file (the mirror refuses a backslash in the name) doesn't block the
+# One poison file (unreadable here, so it sorts and fails before the good one) doesn't block the
 # others, but the round still fails; non-image files are never tried.
-cp "$VP/cars/c.jpg" "$VP/racers/0-cropped/good.jpg"
-cp "$VP/cars/c.jpg" "$VP/racers/bad\\name.jpg"
+cp "$VP/cars/c.jpg" "$VP/racers/zz-good.jpg"
+cp "$VP/cars/c.jpg" "$VP/racers/bad-unreadable.jpg"
+chmod 000 "$VP/racers/bad-unreadable.jpg"
 echo "<?php" > "$VP/racers/shell.php"
+mkdir -p "$VP/racers/.thumbnails"
+cp "$VP/cars/c.jpg" "$VP/racers/.thumbnails/x.jpg"
 if agent --once 2>"$AGENT_DIR/err.txt"; then
     test_fails "--once should fail while a photo is refused"
 fi
-grep -q 'bad.name.jpg' "$AGENT_DIR/err.txt" || test_fails "poison file not logged"
+grep -q 'bad-unreadable.jpg' "$AGENT_DIR/err.txt" || test_fails "poison file not logged"
 grep -q "$MIRROR_TOKEN" "$AGENT_DIR/err.txt" && test_fails "token in the log"
 grep -q 'shell.php' "$AGENT_DIR/err.txt" && test_fails "non-image file was tried"
-[ -f "$T/mirror/racers/0-cropped/good.jpg" ] || test_fails "good photo blocked by the poison file"
-jq -e 'has("racers:0-cropped/good.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fails "good photo not recorded"
+grep -q 'thumbnails' "$AGENT_DIR/err.txt" && test_fails "dot directory was tried"
+[ -f "$T/mirror/racers/zz-good.jpg" ] || test_fails "good photo blocked by the poison file"
+jq -e 'has("racers:zz-good.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fails "good photo not recorded"
 [ ! -e "$T/mirror/racers/shell.php" ] || test_fails "shell.php uploaded"
-rm -f "$VP/racers/bad\\name.jpg"
+rm -f "$VP/racers/bad-unreadable.jpg"
 agent --once || test_fails "--once after removing the poison file failed"
 
 # The photo endpoint refuses paths that escape the photo directory (and needs the token)

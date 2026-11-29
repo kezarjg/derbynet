@@ -298,6 +298,10 @@ function push_changed_tables($config, PDO $db) {
   return $changed;
 }
 
+// No usable answer from the mirror (unreachable, timed out, not JSON), as
+// opposed to the mirror answering that it refuses something.
+class MirrorTransportError extends RuntimeException {}
+
 // Multipart/form-data POST of one file (PHP streams only; no curl extension).
 // $fields are plain text parts.
 function mirror_post_file($config, $action, $fields, $filename, $contents, $content_type) {
@@ -317,10 +321,13 @@ function mirror_post_file($config, $action, $fields, $filename, $contents, $cont
     'ignore_errors' => true)));
   $text = @file_get_contents($config['mirror_url'].'/action.php', false, $context);
   if ($text === false) {
-    throw new RuntimeException("Can't reach {$config['mirror_url']}");
+    throw new MirrorTransportError("Can't reach {$config['mirror_url']}");
   }
   $response = json_decode($text, true);
-  $summary = is_array($response) && isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
+  if (!is_array($response)) {
+    throw new MirrorTransportError("$action: mirror sent a response that isn't JSON");
+  }
+  $summary = isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
   if ($summary != 'success') {
     $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
     throw new RuntimeException("$action: mirror answered $summary ($code)");
@@ -334,9 +341,24 @@ function photo_content_type($name) {
   return isset($types[$ext]) ? $types[$ext] : 'application/octet-stream';
 }
 
+// The paths the mirror's mirror.photo accepts: relative, an image extension, no
+// backslash or NUL, and no component that is empty or starts with a dot.  Keep
+// in step with mirror_relpath_ok in website/ajax/action.mirror.photo.inc.
+function photo_relpath_ok($relpath) {
+  if ($relpath === '' || strpos($relpath, "\0") !== false || strpos($relpath, '\\') !== false) {
+    return false;
+  }
+  foreach (explode('/', $relpath) as $part) {
+    if ($part === '' || $part[0] == '.') {
+      return false;
+    }
+  }
+  return in_array(strtolower(pathinfo($relpath, PATHINFO_EXTENSION)), PHOTO_EXTENSIONS, true);
+}
+
 // Regular files under $dir, as relpath => array(size, mtime).  Symbolic links,
-// anything whose real path isn't under $dir, dot files and files without an
-// image extension are skipped.
+// anything whose real path isn't under $dir, and paths the mirror wouldn't
+// accept (photo_relpath_ok) are skipped.
 function list_photo_files($dir) {
   $files = array();
   $root = $dir === '' ? false : realpath($dir);
@@ -346,8 +368,7 @@ function list_photo_files($dir) {
   $iter = new RecursiveIteratorIterator(
     new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS));
   foreach ($iter as $path => $info) {
-    if ($info->isLink() || !$info->isFile() || $info->getFilename()[0] == '.'
-        || !in_array(strtolower($info->getExtension()), PHOTO_EXTENSIONS, true)) {
+    if ($info->isLink() || !$info->isFile()) {
       continue;
     }
     $real = realpath($path);
@@ -355,6 +376,9 @@ function list_photo_files($dir) {
       continue;
     }
     $relpath = substr($real, strlen($root) + 1);
+    if (!photo_relpath_ok($relpath)) {
+      continue;
+    }
     $files[$relpath] = array($info->getSize(), $info->getMTime());
   }
   ksort($files);
@@ -363,7 +387,8 @@ function list_photo_files($dir) {
 
 // Upload photos whose (relpath, size, mtime) differ from state_dir/photos.json.
 // Each is recorded only once its upload succeeded.  A file that can't be sent
-// is logged (path and reason, never the token) and skipped, so it doesn't hold
+// is logged (path and reason, never the token) and skipped (but an unreachable
+// mirror aborts the step at once), so it doesn't hold
 // up the others; if any failed, the round fails at the end (and is retried
 // with backoff).  Returns the number uploaded.
 function push_photos($config, PDO $db) {
@@ -386,6 +411,8 @@ function push_photos($config, PDO $db) {
         }
         mirror_post_file($config, 'mirror.photo', array('kind' => $kind, 'relpath' => $relpath),
                          'photo', $contents, photo_content_type($relpath));
+      } catch (MirrorTransportError $e) {
+        throw $e;  // the mirror isn't answering: don't try the rest
       } catch (Throwable $e) {
         fwrite(STDERR, "derby-mirror: photo $key not sent: ".$e->getMessage()."\n");
         $failures[] = $key;
