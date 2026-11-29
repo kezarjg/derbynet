@@ -51,14 +51,27 @@ publish_fixture() {
 # everything else is served from $FIXTURES.
 stub_curl_venue() {
   export POLL_BODY="${POLL_BODY:-{\"timer-state\":{\"state\":2\}\}}"
-  stub curl 'out=""; url=""
+  stub curl 'out=""; url=""; fmt=""
 while [ $# -gt 0 ]; do
-  case "$1" in -o|-m) [ "$1" = -o ] && out="$2"; shift;; -*) ;; *) url="$1";; esac; shift
+  case "$1" in
+    -o) out="$2"; shift;;
+    -w) fmt="$2"; shift;;
+    -m) shift;;
+    -*) ;;
+    *) url="$1";;
+  esac; shift
 done
+emit() { if [ -n "$out" ]; then printf "%s" "$1" > "$out"; else printf "%s\n" "$1"; fi; }
 case "$url" in
   *localhost*)
     [ -n "${HEALTH_FAIL:-}" ] && exit 22
-    case "$url" in *query=poll*) echo "$POLL_BODY";; *) echo "<html>derbynet</html>";; esac
+    if [ -n "${SETUP_REDIRECT:-}" ]; then
+      emit ""
+      [ -n "$fmt" ] && printf "302 http://localhost/derbynet/setup.php"
+      exit 0
+    fi
+    case "$url" in *query=poll*) emit "$POLL_BODY";; *) emit "<html>derbynet</html>";; esac
+    [ -n "$fmt" ] && printf "200 "
     exit 0;;
 esac
 f="$FIXTURES/${url##*/}"

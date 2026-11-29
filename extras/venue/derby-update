@@ -126,18 +126,28 @@ refuse_if_racing() {
   fi
 }
 
-# health_check: the site answers and a basic query returns a JSON object.
-# Retries while php-fpm restarts after an install.
+# health_check: DerbyNet answers -- either a basic query returns a JSON object,
+# or (a fresh install not yet set up) it redirects to setup.php.  Retries while
+# php-fpm restarts after an install.
 health_check() {
-  local i
+  local i tmp meta body
+  tmp="$(mktemp)"
   for ((i = 1; i <= DERBY_HEALTH_TRIES; i++)); do
-    if curl -fsS -m 10 -o /dev/null "$DERBY_LOCAL_URL/" 2>/dev/null \
-       && curl -fsS -m 10 "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null \
-          | jq -e 'type == "object"' >/dev/null 2>&1; then
-      return 0
-    fi
+    meta="$(curl -sS -m 10 -o "$tmp" -w '%{http_code} %{redirect_url}' \
+              "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null || true)"
+    body="$(cat "$tmp" 2>/dev/null || true)"
+    case "$meta" in
+      "302 "*/setup.php) rm -f "$tmp"; return 0 ;;
+      "200 "*)
+        # (explicit non-empty check: jq 1.6 reports success on empty input)
+        if [ -n "${body//[[:space:]]/}" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$body"; then
+          rm -f "$tmp"
+          return 0
+        fi ;;
+    esac
     [ "$i" -lt "$DERBY_HEALTH_TRIES" ] && sleep 2
   done
+  rm -f "$tmp"
   return 1
 }
 

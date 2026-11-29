@@ -6,7 +6,7 @@ setup() {
   setup_common
   source "$BATS_TEST_DIRNAME/../derby-update"
   stub_dpkg_and_apt
-  unset POLL_BODY HEALTH_FAIL
+  unset POLL_BODY HEALTH_FAIL SETUP_REDIRECT
   DERBY_FORCE=0
 }
 
@@ -57,6 +57,13 @@ installed() { echo -n "$1" > "$BATS_TEST_TMPDIR/installed"; }
 
 @test "health_check accepts any JSON object, such as a not-set-up failure" {
   export POLL_BODY='{"outcome":{"summary":"failure","code":"nodatabase"}}'
+  stub_curl_venue
+  run health_check
+  [ "$status" -eq 0 ]
+}
+
+@test "health_check accepts a fresh server that redirects to setup.php" {
+  export SETUP_REDIRECT=1
   stub_curl_venue
   run health_check
   [ "$status" -eq 0 ]
