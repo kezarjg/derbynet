@@ -11,6 +11,7 @@ setup_common() {
   export DERBY_DATA_DIRS="$BATS_TEST_TMPDIR/data/lib $BATS_TEST_TMPDIR/data/local"
   export DERBY_LOCAL_URL="http://localhost/derbynet"
   export DERBY_SBIN="$BATS_TEST_TMPDIR/sbin"
+  export DERBY_HEALTH_TRIES=1
   mkdir -p "$BATS_TEST_TMPDIR/data/lib" "$BATS_TEST_TMPDIR/data/local"
 }
 
@@ -43,4 +44,30 @@ make_deb() {
 publish_fixture() {
   make_deb "$1" "$FIXTURES/derbynet-server-venue.deb"
   (cd "$FIXTURES" && sha256sum derbynet-server-venue.deb > derbynet-server-venue.deb.sha256)
+}
+
+# curl stub for a whole update run: localhost URLs answer like a DerbyNet
+# server (poll body from $POLL_BODY; set HEALTH_FAIL=1 to make it fail),
+# everything else is served from $FIXTURES.
+stub_curl_venue() {
+  export POLL_BODY="${POLL_BODY:-{\"timer-state\":{\"state\":2\}\}}"
+  stub curl 'out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o|-m) [ "$1" = -o ] && out="$2"; shift;; -*) ;; *) url="$1";; esac; shift
+done
+case "$url" in
+  *localhost*)
+    [ -n "${HEALTH_FAIL:-}" ] && exit 22
+    case "$url" in *query=poll*) echo "$POLL_BODY";; *) echo "<html>derbynet</html>";; esac
+    exit 0;;
+esac
+f="$FIXTURES/${url##*/}"
+[ -f "$f" ] || exit 22
+if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi'
+}
+
+# Installed-package and apt stubs backed by files in the test dir.
+stub_dpkg_and_apt() {
+  stub dpkg-query '[ -f "$BATS_TEST_TMPDIR/installed" ] && cat "$BATS_TEST_TMPDIR/installed" || exit 1'
+  stub apt-get 'echo "$*" >> "$BATS_TEST_TMPDIR/apt.log"'
 }

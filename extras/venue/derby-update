@@ -6,7 +6,12 @@
 # .github/workflows/venue-server-deb.yml).  Every path and URL below can be
 # overridden through the environment, which is how the tests run it.
 #
-# Usage: derby-update [--status | --restore BACKUP] [--force]
+# Usage: derby-update                 install the newest build (default)
+#        derby-update --version TAG   install a specific release, e.g. venue-1866-ab12cd3
+#        derby-update --rollback      reinstall the previous cached build (data untouched)
+#        derby-update --restore FILE  put a data backup back in place
+#        derby-update --status        show installed / latest versions and backups
+#        add --force to run while a heat is in progress
 
 DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
 DERBY_CACHE_DIR="${DERBY_CACHE_DIR:-/var/cache/derby-update}"
@@ -17,6 +22,7 @@ DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
 
 DEB_ASSET="derbynet-server-venue.deb"
 DERBY_FORCE="${DERBY_FORCE:-0}"
+DERBY_HEALTH_TRIES="${DERBY_HEALTH_TRIES:-10}"
 
 # asset_url TAG FILE: download URL for FILE in release TAG ("latest" allowed).
 asset_url() {
@@ -106,14 +112,109 @@ cmd_restore() {
     echo "derby-update: no such backup: $file" >&2
     return 2
   fi
-  if [ "$DERBY_FORCE" != 1 ] && racing_now; then
-    echo "derby-update: a heat is in progress; refusing (use --force)" >&2
-    return 3
-  fi
+  refuse_if_racing || return 3
   echo "safety backup: $(backup_data)"
   tar -xzf "$file" -C /
   systemctl restart 'php*-fpm.service' || true
   echo "restored $file"
+}
+
+refuse_if_racing() {
+  if [ "$DERBY_FORCE" != 1 ] && racing_now; then
+    echo "derby-update: a heat is in progress; refusing (use --force)" >&2
+    return 3
+  fi
+}
+
+# health_check: the site answers and a basic query returns a JSON object.
+# Retries while php-fpm restarts after an install.
+health_check() {
+  local i
+  for ((i = 1; i <= DERBY_HEALTH_TRIES; i++)); do
+    if curl -fsS -m 10 -o /dev/null "$DERBY_LOCAL_URL/" 2>/dev/null \
+       && curl -fsS -m 10 "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null \
+          | jq -e 'type == "object"' >/dev/null 2>&1; then
+      return 0
+    fi
+    [ "$i" -lt "$DERBY_HEALTH_TRIES" ] && sleep 2
+  done
+  return 1
+}
+
+# self_update TAG: refresh this script from the same release, if it changed.
+self_update() {
+  local tmp
+  tmp="$(mktemp)"
+  if curl -fsSL -o "$tmp" "$(asset_url "$1" derby-update)" 2>/dev/null && [ -s "$tmp" ]; then
+    if ! cmp -s "$tmp" "$DERBY_SBIN/derby-update"; then
+      mkdir -p "$DERBY_SBIN"
+      install -m 0755 "$tmp" "$DERBY_SBIN/derby-update"
+      echo "updated $DERBY_SBIN/derby-update"
+    fi
+  else
+    echo "derby-update: could not refresh derby-update itself (continuing)" >&2
+  fi
+  rm -f "$tmp"
+}
+
+# cmd_update [TAG]: install release TAG (default: latest).
+cmd_update() {
+  local tag="${1:-latest}" tmp deb new cur cached
+  refuse_if_racing || return 3
+  tmp="$(mktemp -d)"
+  if ! deb="$(fetch_release "$tag" "$tmp")"; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  new="$(deb_version "$deb")"
+  cur="$(installed_version)"
+  if [ "$new" = "$cur" ]; then
+    echo "already at $new"
+    rm -rf "$tmp"
+    return 0
+  fi
+  echo "backup: $(backup_data)"
+  mkdir -p "$DERBY_CACHE_DIR"
+  cached="$DERBY_CACHE_DIR/derbynet-server_${new}_all.deb"
+  cp "$deb" "$cached"
+  rm -rf "$tmp"
+  prune "$DERBY_CACHE_DIR" 'derbynet-server_*_all.deb' 5
+  apt-get install -y --allow-downgrades "$cached"
+  if ! health_check; then
+    echo "derby-update: health check failed; run derby-update --rollback" >&2
+    return 4
+  fi
+  self_update "$tag"
+  echo "installed ${new} (was ${cur:-none})"
+}
+
+# cmd_rollback: reinstall the newest cached build older than the installed
+# one.  Code only; data is left alone (see --restore).
+cmd_rollback() {
+  local cur f v best="" bestv=""
+  refuse_if_racing || return 3
+  cur="$(installed_version)"
+  for f in "$DERBY_CACHE_DIR"/derbynet-server_*_all.deb; do
+    [ -f "$f" ] || continue
+    v="$(deb_version "$f")"
+    if [ -z "$cur" ] || ! dpkg --compare-versions "$v" lt "$cur"; then
+      continue
+    fi
+    if [ -z "$bestv" ] || dpkg --compare-versions "$v" gt "$bestv"; then
+      best="$f"
+      bestv="$v"
+    fi
+  done
+  if [ -z "$best" ]; then
+    echo "derby-update: no earlier version cached" >&2
+    return 5
+  fi
+  apt-get install -y --allow-downgrades "$best"
+  if ! health_check; then
+    echo "derby-update: health check failed after rollback" >&2
+    return 4
+  fi
+  echo "rolled back to $bestv (was $cur)"
 }
 
 cmd_status() {
@@ -132,25 +233,29 @@ cmd_status() {
 }
 
 usage() {
-  echo "Usage: derby-update [--status | --restore BACKUP] [--force]" >&2
+  sed -n 's/^# \{0,1\}//; /^Usage:/,/--force/p' "$0" >&2
 }
 
 main() {
   set -euo pipefail
-  local cmd="" arg=""
+  local cmd=update arg=latest
   while [ $# -gt 0 ]; do
     case "$1" in
       --force) DERBY_FORCE=1 ;;
       --status) cmd=status ;;
+      --rollback) cmd=rollback ;;
+      --version) cmd=update; arg="${2:-}"; shift ;;
       --restore) cmd=restore; arg="${2:-}"; shift ;;
       *) usage; exit 2 ;;
     esac
     shift
   done
+  [ -n "$arg" ] || { usage; exit 2; }
   case "$cmd" in
+    update) cmd_update "$arg" ;;
+    rollback) cmd_rollback ;;
     status) cmd_status ;;
-    restore) [ -n "$arg" ] || { usage; exit 2; }; cmd_restore "$arg" ;;
-    *) usage; exit 2 ;;
+    restore) cmd_restore "$arg" ;;
   esac
 }
 
