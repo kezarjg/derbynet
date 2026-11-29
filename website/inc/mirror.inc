@@ -11,6 +11,25 @@ require_once('inc/permissions.inc');
 define('MIRROR_ALLOWED_ACTIONS',
        array('vote.cast', 'mirror.put', 'mirror.photo', 'mirror.clear-votes'));
 
+// Tables the venue replaces wholesale on the mirror, in push order.
+define('MIRROR_TABLES',
+       array('Classes', 'Ranks', 'Partitions', 'ConstituentClasses',
+             'RegistrationInfo', 'Rounds', 'Roster', 'RaceChart',
+             'AwardTypes', 'Awards', 'BallotAwards'));
+
+// The only RaceInfo keys the mirror accepts from the venue.  Never directory,
+// timer, or replay keys.  The sync agent on the venue side mirrors this list.
+define('MIRROR_RACEINFO_KEYS',
+       array('balloting', 'ballot_password', 'mirror-release-results',
+             'scoring', 'lane_count', 'unused-lane-mask', 'reverse-lanes',
+             'name-style', 'use-subgroups', 'partition-label',
+             'supergroup-label', 'group-formation-rule', 'ClassID', 'RoundID',
+             'Heat', 'NowRacingState', 'finish-formatting',
+             'photos-on-now-racing', 'show-racer-photos-rr',
+             'show-car-photos-rr', 'show-cars-on-deck', 'max-runs-per-car',
+             'n-pack-trophies', 'n-den-trophies', 'n-rank-trophies',
+             'one-trophy-per', 'track-length'));
+
 function mirror_token_file() {
   $configdir = isset($_SERVER['DERBYNET_CONFIG_DIR']) ? $_SERVER['DERBYNET_CONFIG_DIR'] : 'local';
   return $configdir.DIRECTORY_SEPARATOR.'mirror-token';

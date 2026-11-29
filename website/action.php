@@ -91,11 +91,16 @@ if ($is_action) {
   foreach ($_POST as $attr => $val) {
     $args[$attr] = $attr == 'password' ? '...' : $val;
   }
-  json_out('action', $args);
+  $is_mirror_action = strpos($args['action'], 'mirror.') === 0;
+  // mirror.* actions carry the shared token and bulk payloads: neither is
+  // echoed in the response or recorded in ActionHistory.
+  if (!$is_mirror_action) {
+    json_out('action', $args);
+  }
   json_out('outcome', array('summary' => 'in-progress',
                             'code' => 'in-progress',
                             'description' => 'No outcome defined.'));
-  if (isset($db) &&
+  if (isset($db) && !$is_mirror_action &&
       !($args['action'] == 'timer-message' && $args['message'] == 'HEARTBEAT') &&
       array_search($args['action'], array('role.login', 'vote.cast', 'replay-message')) === false) {
     record_action($args);
