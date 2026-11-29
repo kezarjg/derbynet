@@ -2,6 +2,7 @@
 
 Date: 2026-11-28
 Branch: `feature/venue-mirror` (design docs only, no code yet)
+Last updated: 2026-11-29
 
 ## Designs awaiting approval
 
@@ -25,6 +26,30 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 4. Implement the replay recorder.
 5. Brainstorm the onn Google TV kiosk app (auto-launch, auto-connect, driven
    from the coordinator's station).
+
+## Built so far (2026-11-29)
+
+All records are in the infrastructure repo, branch `derby-router`:
+`shared/configs/openwrt-derby-router/` and `shared/configs/derby-venue-pc/`.
+
+- **Derby router:** the PortableNet GL-AR750 on OpenWrt 24.10.5. Its AP is
+  `DerbyNet` (2.4 GHz). Uplinks are wired WAN, then Kezarnet, then the `Vivo X`
+  phone hotspot, and failover has been tested.
+- **Venue PC:** Dell Inspiron 3050 Micro (J1800, 2 GB, 32 GB SSD, one USB 3
+  port).
+  - Fresh Debian 13, hostname `derby-venue`, at `172.20.102.10` (reserved on
+    the router).
+  - On kezarnet as `100.64.0.7` with `tag:derby`. It can be reached but can't
+    initiate connections.
+  - The router is reachable through it.
+  - Tested in the venue layout (router WAN unplugged, uplink over Wi-Fi): all
+    of it came up on its own about 4.5 minutes after power-on.
+- **Last year's venue box** is the same Dell. It was backed up before the wipe
+  to devbox `~/backups/derby-venue-pc-2026-01/` (timer config
+  `/etc/derbynet.conf`, headless-camera code, ctl scripts).
+- **RAM upgrade** (DDR3L-1600 SO-DIMM, 8 GB) is on hold until the camera test
+  with real footage. A synthetic test made a clip from 8 s of 720p120 in about
+  9 s, so expect about 5–7 s for a real clip.
 
 ## Hardware decided
 
