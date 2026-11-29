@@ -64,8 +64,17 @@ All records are in the infrastructure repo, branch `derby-router`:
   until DerbyNet's setup is done.
 - Proven live: an upgrade from 1870 to 1873 (with a backup), a no-op update,
   and `--rollback` to 1870 with the data byte-identical, then back to 1873.
+- **Events on the box (2026-11-29):** `2026/Pack166` is last year's full race,
+  copied from the Slate Hill K3s volume, as a reference/test event.
+  `2027/Pack166` is a new event built from it: classes, rounds, award types,
+  awards (no winners), scenes, timer settings and display/scoring/replay
+  settings, with racers, results, votes and kiosk registrations cleared. The
+  custom kiosks `scout-oath` and `scout-law` are in
+  `/var/www/html/derbynet/local/kiosks`. Last year's `config-roles.inc` was
+  deliberately not carried over (old passwords). Devbox copy:
+  `~/backups/slate-hill-derbynet-2026/`.
 - **Next on the box:** run DerbyNet's setup at `http://100.64.0.7/derbynet/`
-  and add the Timer password to `/etc/derbynet.conf` if one is set.
+  choose the existing `2027/Pack166` event, set new role passwords, and add the Timer password to `/etc/derbynet.conf` if one is set.
 - To release a build: merge into `venue` and push. On the box, run
   `sudo derby-update`.
 
