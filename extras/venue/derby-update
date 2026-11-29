@@ -6,7 +6,7 @@
 # .github/workflows/venue-server-deb.yml).  Every path and URL below can be
 # overridden through the environment, which is how the tests run it.
 #
-# Usage: derby-update [--status]
+# Usage: derby-update [--status | --restore BACKUP] [--force]
 
 DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
 DERBY_CACHE_DIR="${DERBY_CACHE_DIR:-/var/cache/derby-update}"
@@ -16,6 +16,7 @@ DERBY_LOCAL_URL="${DERBY_LOCAL_URL:-http://localhost/derbynet}"
 DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
 
 DEB_ASSET="derbynet-server-venue.deb"
+DERBY_FORCE="${DERBY_FORCE:-0}"
 
 # asset_url TAG FILE: download URL for FILE in release TAG ("latest" allowed).
 asset_url() {
@@ -54,6 +55,67 @@ installed_version() {
   dpkg-query -W -f='${Version}' derbynet-server 2>/dev/null || true
 }
 
+# racing_now: true (0) only while the timer reports a staged (3) or running (4)
+# heat.  Any failure to ask -- server down, not set up, not JSON -- counts as
+# not racing.
+racing_now() {
+  local body state
+  body="$(curl -fsS -m 5 "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null)" || return 1
+  state="$(jq -r '."timer-state".state // empty' <<<"$body" 2>/dev/null)" || return 1
+  [ "$state" = 3 ] || [ "$state" = 4 ]
+}
+
+# prune DIR GLOB KEEP: delete all but the KEEP newest files matching GLOB.
+prune() {
+  local dir="$1" glob="$2" keep="$3"
+  # shellcheck disable=SC2012,SC2086  # our own file names; GLOB must expand
+  ls -1t "$dir"/$glob 2>/dev/null | tail -n +"$((keep + 1))" | while read -r f; do
+    rm -f -- "$f"
+  done
+}
+
+# backup_data: tarball of the data directories, with every SQLite database
+# copied through sqlite3's online backup so the copy is consistent even while
+# the server is using it.  Prints the tarball path.
+backup_data() {
+  local stage out dir db
+  mkdir -p "$DERBY_BACKUP_DIR"
+  out="$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S).tar.gz"
+  stage="$(mktemp -d)"
+  for dir in $DERBY_DATA_DIRS; do
+    [ -d "$dir" ] || continue
+    mkdir -p "$stage$dir"
+    cp -a "$dir/." "$stage$dir/"
+    find "$stage$dir" -type f \( -name '*-wal' -o -name '*-shm' -o -name '*-journal' \) -delete
+    while IFS= read -r -d '' db; do
+      rm -f "$stage$db"
+      sqlite3 "$db" ".backup '$stage$db'"
+    done < <(find "$dir" -type f \( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) -print0)
+  done
+  tar -czf "$out" -C "$stage" .
+  rm -rf "$stage"
+  prune "$DERBY_BACKUP_DIR" 'derbynet-*.tar.gz' 20
+  echo "$out"
+}
+
+# cmd_restore BACKUP: put a data backup back in place (after taking a fresh
+# safety backup).  Refuses mid-heat unless DERBY_FORCE=1.
+cmd_restore() {
+  local file="$1"
+  if [ ! -f "$file" ]; then
+    echo "derby-update: no such backup: $file" >&2
+    return 2
+  fi
+  if [ "$DERBY_FORCE" != 1 ] && racing_now; then
+    echo "derby-update: a heat is in progress; refusing (use --force)" >&2
+    return 3
+  fi
+  echo "safety backup: $(backup_data)"
+  tar -xzf "$file" -C /
+  systemctl restart 'php*-fpm.service' || true
+  echo "restored $file"
+}
+
 cmd_status() {
   local tmp deb latest="unavailable" installed
   installed="$(installed_version)"
@@ -70,13 +132,24 @@ cmd_status() {
 }
 
 usage() {
-  echo "Usage: derby-update [--status]" >&2
+  echo "Usage: derby-update [--status | --restore BACKUP] [--force]" >&2
 }
 
 main() {
   set -euo pipefail
-  case "${1:-}" in
-    --status) cmd_status ;;
+  local cmd="" arg=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) DERBY_FORCE=1 ;;
+      --status) cmd=status ;;
+      --restore) cmd=restore; arg="${2:-}"; shift ;;
+      *) usage; exit 2 ;;
+    esac
+    shift
+  done
+  case "$cmd" in
+    status) cmd_status ;;
+    restore) [ -n "$arg" ] || { usage; exit 2; }; cmd_restore "$arg" ;;
     *) usage; exit 2 ;;
   esac
 }
