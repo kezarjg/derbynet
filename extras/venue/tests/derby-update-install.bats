@@ -161,3 +161,38 @@ stub_apt_with_prerm_bug() {
   [ ! -e "$DERBY_CONFIG_DIR/config-database.inc" ]
   [ ! -e "$DERBY_CONFIG_DIR/config-roles.inc" ]
 }
+
+@test "self_update installs a changed derby-mirror and try-restarts the service" {
+  printf '#!/bin/bash\necho new-derby-update\n' > "$FIXTURES/derby-update"
+  printf '#!/usr/bin/env php\n<?php // new mirror\n' > "$FIXTURES/derby-mirror"
+  stub_curl_fixtures
+  stub systemctl 'echo "$*" >> "$BATS_TEST_TMPDIR/systemctl.log"'
+  run self_update latest
+  [ "$status" -eq 0 ]
+  [ -x "$DERBY_SBIN/derby-mirror" ]
+  grep -q 'new mirror' "$DERBY_SBIN/derby-mirror"
+  grep -qx 'try-restart derby-mirror' "$BATS_TEST_TMPDIR/systemctl.log"
+}
+
+@test "self_update leaves an unchanged derby-mirror alone, without restarting" {
+  printf '#!/bin/bash\necho new-derby-update\n' > "$FIXTURES/derby-update"
+  printf 'same mirror\n' > "$FIXTURES/derby-mirror"
+  mkdir -p "$DERBY_SBIN"
+  cp "$FIXTURES/derby-mirror" "$DERBY_SBIN/derby-mirror"
+  stub_curl_fixtures
+  stub systemctl 'echo "$*" >> "$BATS_TEST_TMPDIR/systemctl.log"'
+  run self_update latest
+  [ "$status" -eq 0 ]
+  [ ! -f "$BATS_TEST_TMPDIR/systemctl.log" ]
+}
+
+@test "self_update warns but succeeds when derby-mirror cannot be downloaded" {
+  printf '#!/bin/bash\necho new-derby-update\n' > "$FIXTURES/derby-update"
+  stub_curl_fixtures
+  stub systemctl 'echo "$*" >> "$BATS_TEST_TMPDIR/systemctl.log"'
+  run self_update latest
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"derby-mirror"* ]]
+  [ ! -f "$BATS_TEST_TMPDIR/systemctl.log" ]
+  [ ! -e "$DERBY_SBIN/derby-mirror" ]
+}

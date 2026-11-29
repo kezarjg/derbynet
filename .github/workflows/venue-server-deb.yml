@@ -88,7 +88,7 @@ jobs:
           cp "${debs[0]}" out/derbynet-server-venue.deb
           cp "${debs[0]}" "out/derbynet-server_${VERSION}_all.deb"
           (cd out && sha256sum derbynet-server-venue.deb > derbynet-server-venue.deb.sha256)
-          cp extras/venue/derby-update extras/venue/derby-bootstrap out/
+          cp extras/venue/derby-update extras/venue/derby-bootstrap extras/venue/derby-mirror out/
           ls -la out
 
       - name: Publish release
