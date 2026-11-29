@@ -135,6 +135,15 @@ All records are in the infrastructure repo, branch `derby-router`:
   - Risk: the school web filter may block Headscale or Tailscale's relays.
     Test that along with the mirror. The phone/hotspot tether is the fallback.
 
+## Timer decisions (2026-11-29)
+
+- The timer stays on the official `derbynet-timer` apt package (Java
+  `derby-timer.jar`). The server will be built from the fork as a `.deb` with a
+  `+kezar` version suffix.
+- `timer-connection-timeouts` is upstream PR #403 (open, unreviewed). It
+  matters less now that the server is local. It isn't carried for now. If it's
+  ever used, drop its debug-logging commit (ea84d9bb).
+
 ## Open items
 
 - When the camera arrives: run `v4l2-ctl --list-formats-ext` and a throwaway
@@ -144,7 +153,7 @@ All records are in the infrastructure repo, branch `derby-router`:
 - Branch cleanup is undecided:
   - Does `feature/race-simulator-v2` include the car-number fix from
     `testing/race-simulator`?
-  - Should `testing/race-simulator`, `testing/simulator-with-skipback` and
-    `python-timer-module` be deleted?
+  - Should `testing/race-simulator` and `testing/simulator-with-skipback` be
+    deleted? (`python-timer-module` was empty and was deleted 2026-11-29.)
 - The `replay-dynamic-skipback` branch needs rebasing onto master. There is one
   conflicting hunk, in `action.timer-message.inc`.
