@@ -58,6 +58,11 @@ in `/var/lib/derbynet-timer` grow by about 1 KB a minute.
   `/var/lib/derbynet` and `/var/www/html/derbynet/local`, and SQLite files
   are copied with `sqlite3 .backup`.
 - **Package cache:** `/var/cache/derby-update/` keeps 5.
+- **Setup files:** DerbyNet's own package deletes `local/config-database.inc`
+  and `local/config-roles.inc` on every upgrade (its `prerm` doesn't tell an
+  upgrade from a removal). `derby-update` saves them before installing and
+  puts them back, so a plain `apt-get install` of a server `.deb` loses your
+  setup, but `derby-update` doesn't.
 - **Health check:** passes when `action.php?query=poll` returns a JSON object,
   or, on a fresh install that hasn't been set up, when it redirects to
   `setup.php`.

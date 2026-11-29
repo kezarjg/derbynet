@@ -117,3 +117,47 @@ installed() { echo -n "$1" > "$BATS_TEST_TMPDIR/installed"; }
   [[ "$output" == *"backup failed"* ]]
   [ ! -f "$BATS_TEST_TMPDIR/apt.log" ]
 }
+
+# DerbyNet's own prerm deletes local/config-database.inc and config-roles.inc
+# on every upgrade; simulate that in the apt-get stub.
+stub_apt_with_prerm_bug() {
+  stub apt-get 'echo "$*" >> "$BATS_TEST_TMPDIR/apt.log"; rm -f "$DERBY_CONFIG_DIR"/config-database.inc "$DERBY_CONFIG_DIR"/config-roles.inc'
+}
+
+@test "cmd_update keeps DerbyNet's setup files across the install" {
+  installed 11.0-1866+kezar.ab12cd3
+  publish_fixture 11.0-1867+kezar.cd34ef5
+  echo "db-config" > "$DERBY_CONFIG_DIR/config-database.inc"
+  echo "roles-config" > "$DERBY_CONFIG_DIR/config-roles.inc"
+  stub_curl_venue
+  stub_apt_with_prerm_bug
+  run cmd_update latest
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DERBY_CONFIG_DIR/config-database.inc")" = "db-config" ]
+  [ "$(cat "$DERBY_CONFIG_DIR/config-roles.inc")" = "roles-config" ]
+}
+
+@test "cmd_rollback keeps DerbyNet's setup files across the install" {
+  installed 11.0-1867+kezar.cd34ef5
+  mkdir -p "$DERBY_CACHE_DIR"
+  make_deb 11.0-1866+kezar.ab12cd3 "$DERBY_CACHE_DIR/derbynet-server_11.0-1866+kezar.ab12cd3_all.deb"
+  echo "db-config" > "$DERBY_CONFIG_DIR/config-database.inc"
+  echo "roles-config" > "$DERBY_CONFIG_DIR/config-roles.inc"
+  stub_curl_venue
+  stub_apt_with_prerm_bug
+  run cmd_rollback
+  [ "$status" -eq 0 ]
+  [ "$(cat "$DERBY_CONFIG_DIR/config-database.inc")" = "db-config" ]
+  [ "$(cat "$DERBY_CONFIG_DIR/config-roles.inc")" = "roles-config" ]
+}
+
+@test "cmd_update on a fresh, not-yet-set-up server creates no setup files" {
+  installed 11.0-1866+kezar.ab12cd3
+  publish_fixture 11.0-1867+kezar.cd34ef5
+  stub_curl_venue
+  stub_apt_with_prerm_bug
+  run cmd_update latest
+  [ "$status" -eq 0 ]
+  [ ! -e "$DERBY_CONFIG_DIR/config-database.inc" ]
+  [ ! -e "$DERBY_CONFIG_DIR/config-roles.inc" ]
+}

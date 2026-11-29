@@ -19,8 +19,12 @@ DERBY_BACKUP_DIR="${DERBY_BACKUP_DIR:-/var/backups/derbynet}"
 DERBY_DATA_DIRS="${DERBY_DATA_DIRS:-/var/lib/derbynet /var/www/html/derbynet/local}"
 DERBY_LOCAL_URL="${DERBY_LOCAL_URL:-http://localhost/derbynet}"
 DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
+DERBY_CONFIG_DIR="${DERBY_CONFIG_DIR:-/var/www/html/derbynet/local}"
 
 DEB_ASSET="derbynet-server-venue.deb"
+# DerbyNet's setup (written by setup.php).  The derbynet-server package's prerm
+# deletes these on every upgrade, not just on removal, so install_deb keeps them.
+SETUP_FILES="config-database.inc config-roles.inc"
 DERBY_FORCE="${DERBY_FORCE:-0}"
 DERBY_HEALTH_TRIES="${DERBY_HEALTH_TRIES:-10}"
 
@@ -187,6 +191,28 @@ self_update() {
   rm -f "$tmp"
 }
 
+# install_deb FILE: apt-get install a server .deb, keeping DerbyNet's setup
+# files, which the outgoing package's prerm removes during an upgrade.
+install_deb() {
+  local deb="$1" keep f rc=0
+  keep="$(mktemp -d)"
+  for f in $SETUP_FILES; do
+    if [ -f "$DERBY_CONFIG_DIR/$f" ]; then
+      cp -p "$DERBY_CONFIG_DIR/$f" "$keep/$f"
+    fi
+  done
+  apt-get install -y --allow-downgrades "$deb" || rc=$?
+  for f in $SETUP_FILES; do
+    if [ -f "$keep/$f" ] && [ ! -f "$DERBY_CONFIG_DIR/$f" ]; then
+      mkdir -p "$DERBY_CONFIG_DIR"
+      cp -p "$keep/$f" "$DERBY_CONFIG_DIR/$f"
+      echo "kept DerbyNet setup file $f"
+    fi
+  done
+  rm -rf "$keep"
+  return "$rc"
+}
+
 # cmd_update [TAG]: install release TAG (default: latest).
 cmd_update() {
   local tag="${1:-latest}" tmp deb new cur cached
@@ -215,7 +241,7 @@ cmd_update() {
   cp "$deb" "$cached"
   rm -rf "$tmp"
   prune "$DERBY_CACHE_DIR" 'derbynet-server_*_all.deb' 5
-  apt-get install -y --allow-downgrades "$cached"
+  install_deb "$cached"
   if ! health_check; then
     echo "derby-update: health check failed; run derby-update --rollback" >&2
     return 4
@@ -245,7 +271,7 @@ cmd_rollback() {
     echo "derby-update: no earlier version cached" >&2
     return 5
   fi
-  apt-get install -y --allow-downgrades "$best"
+  install_deb "$best"
   if ! health_check; then
     echo "derby-update: health check failed after rollback" >&2
     return 4

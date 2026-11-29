@@ -12,6 +12,7 @@ setup_common() {
   export DERBY_LOCAL_URL="http://localhost/derbynet"
   export DERBY_SBIN="$BATS_TEST_TMPDIR/sbin"
   export DERBY_HEALTH_TRIES=1
+  export DERBY_CONFIG_DIR="$BATS_TEST_TMPDIR/data/local"
   mkdir -p "$BATS_TEST_TMPDIR/data/lib" "$BATS_TEST_TMPDIR/data/local"
 }
 
