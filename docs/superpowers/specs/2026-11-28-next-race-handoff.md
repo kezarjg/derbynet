@@ -52,6 +52,23 @@ All records are in the infrastructure repo, branch `derby-router`:
   with real footage. A synthetic test made a clip from 8 s of 720p120 in about
   9 s, so expect about 5–7 s for a real clip.
 
+## DerbyNet on the venue PC (2026-11-29)
+
+- Installed by `derby-bootstrap` from the fork's GitHub releases (design
+  `2026-11-29-venue-build-and-update-design.md`, code on branch
+  `feature/venue-deploy` in `extras/venue/`, README `extras/venue/README.md`).
+- Server `derbynet-server` 11.0-1873+kezar.84857d2. Timer `derbynet-timer`
+  11.0-1859 from derbynet.org. The apt pin was verified: derbynet.org's server
+  sits at priority -1.
+- `derbynet-timer.service` (user `derbytimer`, dialout) is enabled. It retries
+  until DerbyNet's setup is done.
+- Proven live: an upgrade from 1870 to 1873 (with a backup), a no-op update,
+  and `--rollback` to 1870 with the data byte-identical, then back to 1873.
+- **Next on the box:** run DerbyNet's setup at `http://100.64.0.7/derbynet/`
+  and add the Timer password to `/etc/derbynet.conf` if one is set.
+- To release a build: merge into `venue` and push. On the box, run
+  `sudo derby-update`.
+
 ## Hardware decided
 
 - Headless Linux venue PC at the finish line on battery: server, timer and
