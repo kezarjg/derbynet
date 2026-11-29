@@ -1,0 +1,129 @@
+# Build the fork's derbynet-server .deb for the venue PC and publish it as a
+# GitHub release.  The venue PC installs it with extras/venue/derby-update.
+#
+# - push to the `venue` branch  -> release marked "latest" (what derby-update installs)
+# - manual run with any ref     -> pre-release (install with derby-update --version TAG)
+
+name: venue-server-deb
+
+on:
+  push:
+    branches: [venue]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or commit to build"
+        required: true
+        default: venue
+
+permissions:
+  contents: write
+
+concurrency:
+  group: venue-server-deb
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Install test tools
+        run: sudo apt-get update && sudo apt-get install -y bats shellcheck jq sqlite3
+      - name: Test venue scripts
+        run: bats extras/venue/tests
+      - name: Shellcheck venue scripts
+        run: shellcheck extras/venue/derby-update extras/venue/derby-bootstrap
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0   # the commit count is part of the version
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install build tools
+        run: sudo apt-get update && sudo apt-get install -y ant libreoffice-writer-nogui
+
+      - name: Compute version
+        id: version
+        run: |
+          count="$(git rev-list --count HEAD)"
+          sha="$(git rev-parse --short=7 HEAD)"
+          {
+            echo "count=$count"
+            echo "sha=$sha"
+            echo "full_sha=$(git rev-parse HEAD)"
+            echo "version=11.0-$count+kezar.$sha"
+            echo "tag=venue-$count-$sha"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Debian packages
+        run: ant -Dsoffice=/usr/bin/soffice -Dgit-rev-count="${{ steps.version.outputs.count }}+kezar.${{ steps.version.outputs.sha }}" dist.debian
+
+      - name: Collect release assets
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir out
+          debs=(../derbynet-server_*.deb)
+          if [ "${#debs[@]}" -ne 1 ] || [ ! -f "${debs[0]}" ]; then
+            echo "expected exactly one derbynet-server .deb, found: ${debs[*]}" >&2
+            exit 1
+          fi
+          built="$(dpkg-deb -f "${debs[0]}" Version)"
+          if [ "$built" != "$VERSION" ]; then
+            echo "built version $built does not match expected $VERSION" >&2
+            exit 1
+          fi
+          cp "${debs[0]}" out/derbynet-server-venue.deb
+          cp "${debs[0]}" "out/derbynet-server_${VERSION}_all.deb"
+          (cd out && sha256sum derbynet-server-venue.deb > derbynet-server-venue.deb.sha256)
+          cp extras/venue/derby-update extras/venue/derby-bootstrap out/
+          ls -la out
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          FULL_SHA: ${{ steps.version.outputs.full_sha }}
+          SHA: ${{ steps.version.outputs.sha }}
+          COUNT: ${{ steps.version.outputs.count }}
+          BUILD_REF: ${{ inputs.ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = "push" ]; then
+            kind=--latest
+          else
+            kind=--prerelease
+          fi
+          gh release create "$TAG" out/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$FULL_SHA" \
+            --title "venue build $COUNT ($SHA)" \
+            --notes "derbynet-server $VERSION built from $BUILD_REF at $FULL_SHA. Install on the venue PC with \`sudo derby-update\` (or \`sudo derby-update --version $TAG\`)." \
+            "$kind"
+
+      - name: Keep the newest 10 venue releases and the newest 10 test builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Full releases and pre-releases are pruned separately, and the
+          # current "latest" is never deleted, so test builds can't push out
+          # the release that derby-update installs.
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt,isPrerelease,isLatest \
+            --jq '[.[] | select(.tagName | startswith("venue-"))] | (map(select(.isPrerelease | not)), map(select(.isPrerelease))) | sort_by(.createdAt) | reverse | .[10:] | .[] | select(.isLatest | not) | .tagName' \
+          | while read -r tag; do
+              echo "deleting old release $tag"
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag
+            done

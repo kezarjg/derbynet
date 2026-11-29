@@ -1,0 +1,300 @@
+#!/bin/bash
+#
+# derby-update: install or update the fork's DerbyNet server on the venue PC.
+#
+# Builds come from GitHub releases of github.com/kezarjg/derbynet (see
+# .github/workflows/venue-server-deb.yml).  Every path and URL below can be
+# overridden through the environment, which is how the tests run it.
+#
+# Usage: derby-update                 install the newest build (default)
+#        derby-update --version TAG   install a specific release, e.g. venue-1866-ab12cd3
+#        derby-update --rollback      reinstall the previous cached build (data untouched)
+#        derby-update --restore FILE  put a data backup back in place
+#        derby-update --status        show installed / latest versions and backups
+#        add --force to run while a heat is in progress
+
+DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
+DERBY_CACHE_DIR="${DERBY_CACHE_DIR:-/var/cache/derby-update}"
+DERBY_BACKUP_DIR="${DERBY_BACKUP_DIR:-/var/backups/derbynet}"
+DERBY_DATA_DIRS="${DERBY_DATA_DIRS:-/var/lib/derbynet /var/www/html/derbynet/local}"
+DERBY_LOCAL_URL="${DERBY_LOCAL_URL:-http://localhost/derbynet}"
+DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
+
+DEB_ASSET="derbynet-server-venue.deb"
+DERBY_FORCE="${DERBY_FORCE:-0}"
+DERBY_HEALTH_TRIES="${DERBY_HEALTH_TRIES:-10}"
+
+# asset_url TAG FILE: download URL for FILE in release TAG ("latest" allowed).
+asset_url() {
+  if [ "$1" = "latest" ]; then
+    echo "$DERBY_RELEASE_BASE/latest/download/$2"
+  else
+    echo "$DERBY_RELEASE_BASE/download/$1/$2"
+  fi
+}
+
+# fetch_release TAG DESTDIR: download and verify the server .deb.
+# Prints the .deb path on success; on any failure removes partial files and
+# returns 1.
+fetch_release() {
+  local tag="$1" dest="$2"
+  local deb="$dest/$DEB_ASSET" sum="$dest/$DEB_ASSET.sha256"
+  if curl -fsSL -o "$deb" "$(asset_url "$tag" "$DEB_ASSET")" \
+     && curl -fsSL -o "$sum" "$(asset_url "$tag" "$DEB_ASSET.sha256")" \
+     && (cd "$dest" && sha256sum --quiet -c "$DEB_ASSET.sha256" >/dev/null 2>&1); then
+    rm -f "$sum"
+    echo "$deb"
+    return 0
+  fi
+  rm -f "$deb" "$sum"
+  echo "derby-update: download or checksum failed for release '$tag'" >&2
+  return 1
+}
+
+# deb_version FILE: the Version field of a .deb.
+deb_version() {
+  dpkg-deb -f "$1" Version
+}
+
+# installed_version: installed derbynet-server version, or empty if none.
+installed_version() {
+  dpkg-query -W -f='${Version}' derbynet-server 2>/dev/null || true
+}
+
+# racing_now: true (0) only while the timer reports a staged (3) or running (4)
+# heat.  Any failure to ask -- server down, not set up, not JSON -- counts as
+# not racing.
+racing_now() {
+  local body state
+  body="$(curl -fsS -m 5 "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null)" || return 1
+  state="$(jq -r '."timer-state".state // empty' <<<"$body" 2>/dev/null)" || return 1
+  [ "$state" = 3 ] || [ "$state" = 4 ]
+}
+
+# prune DIR GLOB KEEP: delete all but the KEEP newest files matching GLOB.
+prune() {
+  local dir="$1" glob="$2" keep="$3"
+  # shellcheck disable=SC2012,SC2086  # our own file names; GLOB must expand
+  ls -1t "$dir"/$glob 2>/dev/null | tail -n +"$((keep + 1))" | while read -r f; do
+    rm -f -- "$f"
+  done
+}
+
+# backup_data: tarball of the data directories, with every SQLite database
+# copied through sqlite3's online backup so the copy is consistent even while
+# the server is using it.  The archive holds only the data directories (by
+# path, never "./" or their parents), so extracting it at / can't touch the
+# permissions of / or any parent directory.  Prints the tarball path; on any
+# failure removes the partial archive and returns 1.
+backup_data() {
+  local stage out dir db members=()
+  mkdir -p "$DERBY_BACKUP_DIR" || return 1
+  out="$(mktemp "$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S)-XXXX.tar.gz")" || return 1
+  stage="$(mktemp -d)" || return 1
+  for dir in $DERBY_DATA_DIRS; do
+    [ -d "$dir" ] || continue
+    if ! { mkdir -p "$stage$dir" && cp -a "$dir/." "$stage$dir/"; }; then
+      rm -rf "$stage" "$out"; return 1
+    fi
+    find "$stage$dir" -type f \( -name '*-wal' -o -name '*-shm' -o -name '*-journal' \) -delete
+    while IFS= read -r -d '' db; do
+      if ! sqlite3 "$db" ".backup '$stage$db.new'" || ! mv -f "$stage$db.new" "$stage$db"; then
+        echo "derby-update: could not back up database $db" >&2
+        rm -rf "$stage" "$out"; return 1
+      fi
+      # keep the live file's owner (www-data) and mode, or a restore leaves
+      # DerbyNet with a read-only database; chown only works as root
+      chown --reference="$db" "$stage$db" 2>/dev/null || true
+      chmod --reference="$db" "$stage$db"
+    done < <(find "$dir" -type f \( -name '*.sqlite' -o -name '*.sqlite3' -o -name '*.db' \) -print0)
+    members+=("${dir#/}")
+  done
+  if ! tar -czf "$out" -C "$stage" -- "${members[@]}"; then
+    rm -rf "$stage" "$out"; return 1
+  fi
+  rm -rf "$stage"
+  chmod 0600 "$out"
+  prune "$DERBY_BACKUP_DIR" 'derbynet-*.tar.gz' 20
+  echo "$out"
+}
+
+# cmd_restore BACKUP: put a data backup back in place (after taking a fresh
+# safety backup).  Refuses mid-heat unless DERBY_FORCE=1.
+cmd_restore() {
+  local file="$1"
+  if [ ! -f "$file" ]; then
+    echo "derby-update: no such backup: $file" >&2
+    return 2
+  fi
+  refuse_if_racing || return 3
+  local safety
+  if ! safety="$(backup_data)"; then
+    echo "derby-update: safety backup failed; not restoring" >&2
+    return 6
+  fi
+  echo "safety backup: $safety"
+  # --no-overwrite-dir: never change the mode/owner of directories that exist
+  tar -xzf "$file" -C / --no-overwrite-dir
+  systemctl restart 'php*-fpm.service' || true
+  echo "restored $file"
+}
+
+refuse_if_racing() {
+  if [ "$DERBY_FORCE" != 1 ] && racing_now; then
+    echo "derby-update: a heat is in progress; refusing (use --force)" >&2
+    return 3
+  fi
+}
+
+# health_check: DerbyNet answers -- either a basic query returns a JSON object,
+# or (a fresh install not yet set up) it redirects to setup.php.  Retries while
+# php-fpm restarts after an install.
+health_check() {
+  local i tmp meta body
+  tmp="$(mktemp)"
+  for ((i = 1; i <= DERBY_HEALTH_TRIES; i++)); do
+    meta="$(curl -sS -m 10 -o "$tmp" -w '%{http_code} %{redirect_url}' \
+              "$DERBY_LOCAL_URL/action.php?query=poll&values=timer-state" 2>/dev/null || true)"
+    body="$(cat "$tmp" 2>/dev/null || true)"
+    case "$meta" in
+      "302 "*/setup.php) rm -f "$tmp"; return 0 ;;
+      "200 "*)
+        # (explicit non-empty check: jq 1.6 reports success on empty input)
+        if [ -n "${body//[[:space:]]/}" ] && jq -e 'type == "object"' >/dev/null 2>&1 <<<"$body"; then
+          rm -f "$tmp"
+          return 0
+        fi ;;
+    esac
+    [ "$i" -lt "$DERBY_HEALTH_TRIES" ] && sleep 2
+  done
+  rm -f "$tmp"
+  return 1
+}
+
+# self_update TAG: refresh this script from the same release, if it changed.
+self_update() {
+  local tmp
+  tmp="$(mktemp)"
+  if curl -fsSL -o "$tmp" "$(asset_url "$1" derby-update)" 2>/dev/null && [ -s "$tmp" ]; then
+    if ! cmp -s "$tmp" "$DERBY_SBIN/derby-update"; then
+      mkdir -p "$DERBY_SBIN"
+      install -m 0755 "$tmp" "$DERBY_SBIN/derby-update"
+      echo "updated $DERBY_SBIN/derby-update"
+    fi
+  else
+    echo "derby-update: could not refresh derby-update itself (continuing)" >&2
+  fi
+  rm -f "$tmp"
+}
+
+# cmd_update [TAG]: install release TAG (default: latest).
+cmd_update() {
+  local tag="${1:-latest}" tmp deb new cur cached
+  refuse_if_racing || return 3
+  tmp="$(mktemp -d)"
+  if ! deb="$(fetch_release "$tag" "$tmp")"; then
+    rm -rf "$tmp"
+    return 1
+  fi
+  new="$(deb_version "$deb")"
+  cur="$(installed_version)"
+  if [ "$new" = "$cur" ]; then
+    echo "already at $new"
+    rm -rf "$tmp"
+    return 0
+  fi
+  local backup
+  if ! backup="$(backup_data)"; then
+    echo "derby-update: backup failed; not updating" >&2
+    rm -rf "$tmp"
+    return 6
+  fi
+  echo "backup: $backup"
+  mkdir -p "$DERBY_CACHE_DIR"
+  cached="$DERBY_CACHE_DIR/derbynet-server_${new}_all.deb"
+  cp "$deb" "$cached"
+  rm -rf "$tmp"
+  prune "$DERBY_CACHE_DIR" 'derbynet-server_*_all.deb' 5
+  apt-get install -y --allow-downgrades "$cached"
+  if ! health_check; then
+    echo "derby-update: health check failed; run derby-update --rollback" >&2
+    return 4
+  fi
+  self_update "$tag"
+  echo "installed ${new} (was ${cur:-none})"
+}
+
+# cmd_rollback: reinstall the newest cached build older than the installed
+# one.  Code only; data is left alone (see --restore).
+cmd_rollback() {
+  local cur f v best="" bestv=""
+  refuse_if_racing || return 3
+  cur="$(installed_version)"
+  for f in "$DERBY_CACHE_DIR"/derbynet-server_*_all.deb; do
+    [ -f "$f" ] || continue
+    v="$(deb_version "$f")"
+    if [ -z "$cur" ] || ! dpkg --compare-versions "$v" lt "$cur"; then
+      continue
+    fi
+    if [ -z "$bestv" ] || dpkg --compare-versions "$v" gt "$bestv"; then
+      best="$f"
+      bestv="$v"
+    fi
+  done
+  if [ -z "$best" ]; then
+    echo "derby-update: no earlier version cached" >&2
+    return 5
+  fi
+  apt-get install -y --allow-downgrades "$best"
+  if ! health_check; then
+    echo "derby-update: health check failed after rollback" >&2
+    return 4
+  fi
+  echo "rolled back to $bestv (was $cur)"
+}
+
+cmd_status() {
+  local tmp deb latest="unavailable" installed
+  installed="$(installed_version)"
+  tmp="$(mktemp -d)"
+  if deb="$(fetch_release latest "$tmp" 2>/dev/null)"; then
+    latest="$(deb_version "$deb")"
+  fi
+  rm -rf "$tmp"
+  echo "installed: ${installed:-none}"
+  echo "latest: $latest"
+  echo "recent backups:"
+  # shellcheck disable=SC2012  # names are our own timestamped files
+  ls -1t "$DERBY_BACKUP_DIR"/derbynet-*.tar.gz 2>/dev/null | head -3 | sed 's/^/  /' || true
+}
+
+usage() {
+  sed -n 's/^# \{0,1\}//; /^Usage:/,/--force/p' "$0" >&2
+}
+
+main() {
+  set -euo pipefail
+  local cmd=update arg=latest
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --force) DERBY_FORCE=1 ;;
+      --status) cmd=status ;;
+      --rollback) cmd=rollback ;;
+      --version) cmd=update; arg="${2:-}"; shift ;;
+      --restore) cmd=restore; arg="${2:-}"; shift ;;
+      *) usage; exit 2 ;;
+    esac
+    shift
+  done
+  [ -n "$arg" ] || { usage; exit 2; }
+  case "$cmd" in
+    update) cmd_update "$arg" ;;
+    rollback) cmd_rollback ;;
+    status) cmd_status ;;
+    restore) cmd_restore "$arg" ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
