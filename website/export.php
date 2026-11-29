@@ -10,6 +10,9 @@ require_once('inc/awards.inc');
 require_once('inc/export-all.inc');
 
 require_permission(VIEW_RACE_RESULTS_PERMISSION);
+if (mirror_mode()) {
+  require_permission(VIEW_AWARDS_PERMISSION);
+}
 
 $workbook = export_all();
 

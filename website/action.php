@@ -55,6 +55,15 @@ $in_json = $inc != 'timer-message' && (strpos($inc, 'snapshot') === false)
            // These are to provide an error message for older derby-timer.jar
            && $inc != 'login' && $inc != 'roles';
 
+if ($is_action && mirror_mode() && !mirror_action_allowed($inc)) {
+  // Refuse before anything else, and without echoing any POST fields.
+  header('Content-Type: application/json; charset=utf-8');
+  json_not_authorized();
+  echo json_encode($json_out, JSON_PRETTY_PRINT);
+  echo "\n";
+  exit(0);
+}
+
 if ($in_json) {
   header('Content-Type: application/json; charset=utf-8');
 } else {
@@ -64,6 +73,10 @@ if ($in_json) {
 
 if (substr($inc, -7) != '.nodata') {
   require_once('inc/data.inc');
+  if (mirror_mode()) {
+    // Now that the database is open, apply the release switch.
+    mirror_force_permissions();
+  }
   // We can close the session for writing except for these three that might
   // perform some write to $_SESSION.
   if (strstr($inc, 'ballot.get') === false &&
