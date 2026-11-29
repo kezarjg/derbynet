@@ -60,20 +60,24 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
     tether as the main uplink.
 - **Requirement (user, 2026-11-29): Claude must be able to reach the router for
   diagnosis and testing.**
-  - Claude's proposal, not yet agreed: Claude reaches the router over SSH. The
-    stock firmware runs an SSH server and the login is root. Use key login:
-    install this machine's public key on the router and keep password login
-    as a fallback.
-  - At the venue, the venue PC acts as the jump host. It runs an outbound-only
-    VPN (for example Tailscale), and Claude SSHes through it to the router on
-    the LAN. This keeps the mirror design's rule that nothing at the venue
-    accepts inbound connections from the internet, and the same path lets
-    Claude check the venue PC, DerbyNet and the recorder. Running the VPN on
-    the venue PC rather than the router avoids the AR750's small flash and old
-    firmware.
-  - Not yet decided: where Claude's machine sits relative to the router during
-    testing at home, and whether the school filter allows the VPN. If it
-    doesn't, use the phone tether.
+  - Claude's machine (`devbox`) is on kezarnet, the user's Tailscale network.
+    kezarnet runs on a self-hosted Headscale server at `headscale.kezarnet.com`
+    and spans the user's home and the scout barn.
+  - **The AR750 is already a node on kezarnet** (`ar750-travel`, 100.64.0.1).
+    It was last seen about 196 days before 2026-11-29, so Tailscale has run on
+    it before. Plan: power it on and check that it rejoins. If its node key has
+    expired, re-authorise it on Headscale. Then Claude reaches it over SSH at
+    its tailnet address from anywhere, at home or at the venue. Use key login
+    with `devbox`'s key, and keep password login as a fallback.
+  - Backup path: the venue PC also joins kezarnet, so Claude can reach the PC
+    (DerbyNet, timer, recorder) and, through it, the router on the LAN. Both
+    paths are outbound-only, so the mirror design's rule (nothing at the venue
+    accepts inbound connections) still holds.
+  - Risk: the school web filter may block the Headscale server or Tailscale's
+    relays. Test this along with the mirror's reachability. The phone tether is
+    the fallback.
+  - Check that Tailscale on the AR750 survives a firmware update. Its flash is
+    small, so the update may wipe it.
 
 ## Open items
 
