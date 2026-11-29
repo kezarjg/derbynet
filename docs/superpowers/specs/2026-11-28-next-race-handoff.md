@@ -7,7 +7,8 @@ Last updated: 2026-11-29
 ## Designs awaiting approval
 
 1. `2026-11-27-venue-cloud-mirror-design.md`: DerbyNet runs at the venue
-   (SQLite), with a live read+vote mirror on the Docker Swarm (MySQL). Approach B
+   (SQLite), with a live read+vote mirror on K3s at Slate Hill (also SQLite;
+   the hosted DerbyNet moved from Swarm to K3s on 2026-02-23). Approach B
    chosen.
 2. `2026-11-27-replay-recorder-design.md`: a recorder service on the venue PC
    cuts a 120 fps MP4 per heat, and `replay.php` plays it as an overlay on the
@@ -20,8 +21,8 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 
 1. The permission fix for `query.ballot.results` and `query.award.list`. This
    is a separate small change and a good upstream candidate.
-2. Test `feature/mysql-schema` end to end on MySQL (setup, racers, schedule,
-   results, standings, voting). This is a prerequisite for the mirror.
+2. Build DerbyNet on the venue PC: the server as a `.deb` from the fork, the
+   timer from the official apt package.
 3. Implement the mirror.
 4. Implement the replay recorder.
 5. Brainstorm the onn Google TV kiosk app (auto-launch, auto-connect, driven
@@ -87,7 +88,7 @@ All records are in the infrastructure repo, branch `derby-router`:
   route is changed to match it and approved on Headscale.
 - **Load:** about 6–12 devices: the venue PC, 1–2 coordinator laptops, onn
   sticks, and maybe a check-in laptop. Parents use their own phone data to
-  reach the Swarm mirror and never join this network.
+  reach the mirror and never join this network.
 - **Wire the venue PC** to a LAN port. Displays and laptops use Wi-Fi.
 - **The network is private,** with a password that isn't shared with parents.
 - **To check before race day:**
@@ -97,7 +98,7 @@ All records are in the infrastructure repo, branch `derby-router`:
     on the uplink.
   - Test Wi-Fi range to the onn sticks in the actual room. If it's weak, add an
     access point plugged into a LAN port.
-  - Test that the school web filter lets the router reach the Swarm mirror over
+  - Test that the school web filter lets the router reach the mirror over
     HTTPS. If it doesn't, ask school IT to allow the domain, or use the phone
     tether as the main uplink.
 - **Requirement (user, 2026-11-29): Claude must be able to reach the router for
@@ -148,8 +149,9 @@ All records are in the infrastructure repo, branch `derby-router`:
 
 - When the camera arrives: run `v4l2-ctl --list-formats-ext` and a throwaway
   test that records at each frame rate and plays back slowed.
-- Not yet known: whether last year's deployment ran on MySQL. Check
-  `local/config-database.inc` on the Swarm deployment.
+- Answered 2026-11-29: last year's race ran on **SQLite**, not MySQL (checked on
+  the K3s volume `derbynet-data`). The mirror stays on SQLite until a real
+  problem appears. `feature/mysql-schema` is now only a fallback.
 - Branch cleanup is undecided:
   - Does `feature/race-simulator-v2` include the car-number fix from
     `testing/race-simulator`?

@@ -1,7 +1,7 @@
 # Venue server with live cloud mirror — design
 
 Date: 2026-11-27
-Status: draft, awaiting approval
+Status: draft, awaiting approval (updated 2026-11-29: mirror on K3s, SQLite)
 
 ## Why
 
@@ -12,17 +12,22 @@ restart it (see upstream PR #403). Everything at the venue depended on that
 internet link.
 
 For the next race, DerbyNet itself runs **at the venue**, so racing doesn't
-depend on the internet. A **mirror on the Swarm** lets parents follow along live
-on their phones and vote for design awards on race day.
+depend on the internet. A **mirror on the user's cluster** lets parents follow
+along live on their phones and vote for design awards on race day. The hosted
+DerbyNet moved from the Swarm to **K3s at Slate Hill** on 2026-02-23
+(`slate-hill/configs/k3s/apps/derbynet/` in the infrastructure repo:
+`derbynet.scoutbarn.org`, upstream image `jeffpiazza/derbynet_server:v11.0`,
+data on the NFS PVC `derbynet-data`, currently scaled to 0). The mirror runs
+there.
 
 ## Goals
 
 - Racing (timer, replay, check-in, coordinator, room displays) keeps working
   with no internet at the venue.
-- Parents open a public URL on the Swarm and see racers, car photos, the
+- Parents open a public URL on the mirror and see racers, car photos, the
   schedule, heat results and standings **within a few seconds** of the venue
   displays.
-- Parents can vote on the Swarm mirror on race day. The venue tallies votes and
+- Parents can vote on the mirror on race day. The venue tallies votes and
   presents the awards.
 - When the internet drops and comes back, the mirror catches up and votes reach
   the venue, with nobody stepping in.
@@ -71,15 +76,15 @@ on their phones and vote for design awards on race day.
 
 ## Approaches considered
 
-- **A. Swarm forwards parents to the venue** through an outbound tunnel, with
+- **A. The cluster forwards parents to the venue** through an outbound tunnel, with
   no copying at all. It's the simplest and is live by construction, but the
   parent site goes down whenever the venue internet does, and every phone uses
   the venue's upload bandwidth.
-- **B. The venue pushes changes to a Swarm copy (chosen).** The Swarm site stays
+- **B. The venue pushes changes to a cluster copy (chosen).** The mirror site stays
   up showing the last-known state and keeps collecting votes if the venue goes
   offline. The cost is building the sync: a mirror import that never touches
   votes, plus pulling votes back.
-- **C. MySQL replication**, venue primary and Swarm replica. It's live, but it
+- **C. MySQL replication**, venue primary and mirror replica. It's live, but it
   depends on the unverified MySQL branch, and votes can't be written to a
   read-only replica, so it needs B's vote path anyway. Rejected.
 
@@ -89,7 +94,7 @@ The user chose **B**.
 
 ### Roles
 
-| | Venue (authority) | Swarm mirror |
+| | Venue (authority) | Mirror (K3s) |
 |---|---|---|
 | Database | Source of truth for everything except votes | Copy of the parent-facing tables. Source of truth for votes |
 | Who uses it | Timer, replay camera, coordinator, check-in, room kiosks, judges | Parents' phones |
@@ -98,7 +103,7 @@ The user chose **B**.
 ### Data flow
 
 ```
- Venue                                          Swarm
+ Venue                                          K3s (Slate Hill)
  ┌──────────────┐   push changed tables (~2s)  ┌──────────────┐
  │ DerbyNet     │ ───────────────────────────▶ │ DerbyNet     │ ◀── parents'
  │ (authority)  │   push new/changed photos    │ mirror       │     phones
@@ -118,15 +123,15 @@ The user chose **B**.
    - Fetches all `Voters`/`Votes` from the mirror and writes them into the
      venue database.
    Only the venue makes connections, all outbound HTTPS.
-2. **Mirror endpoint (Swarm).** A new action, e.g. `action.mirror.put`, that
+2. **Mirror endpoint (mirror).** A new action, e.g. `action.mirror.put`, that
    accepts one or more complete tables and **replaces just those tables' rows
    inside a single transaction**. It never runs the schema script and never
    touches `Voters` or `Votes`. Parents' pages never see a half-written table.
-3. **Vote export (Swarm).** A new query, e.g. `query.mirror.votes`, that returns
+3. **Vote export (mirror).** A new query, e.g. `query.mirror.votes`, that returns
    all `Voters` and `Votes`.
 4. **Vote import (venue).** The agent **adds or updates** votes in the venue
    database, matching each voter on `Voters.identifier`. It never deletes votes
-   because they're missing from the mirror. If the Swarm moves or redeploys the
+   because they're missing from the mirror. If K3s moves or redeploys the
    mirror and it comes back empty or out of date, the venue keeps every vote it
    already has. Voting happens only on the mirror, so nothing at the venue
    conflicts with it. The venue's own vote page is disabled or redirects to the
@@ -174,23 +179,26 @@ venue-only settings such as photo directories or timer configuration.
 
 ## Databases
 
-- **Mirror (Swarm): MySQL.** The Swarm's web files live on a NAS share
-  (`/share/config/derbynet`), and SQLite didn't work there: network shares don't
-  give SQLite reliable file locking. MySQL keeps its data durable when the web
-  container moves. The mirror endpoint's table replace runs in one InnoDB
-  transaction.
-- **Venue: SQLite** on the venue machine's local disk, as DerbyNet normally
-  runs.
-- So the agent moves data **between two database types**. It should work in
-  terms of table rows (as the snapshot format does), not database files or SQL
-  dumps.
+- **Mirror: SQLite (decided 2026-11-29)** on the mirror's data volume, the same
+  way the hosted DerbyNet has always run. The Jan 2026 race (2026/Pack166) ran
+  on SQLite on the network share. That was checked on the volume on
+  2026-11-29, and no MySQL was ever used. The user doesn't remember a concrete
+  SQLite failure. **Keep SQLite until a real problem appears.**
+- If one does (for example, locking errors on the NFS volume under the push
+  plus parent load), the fallbacks are: move the mirror's volume to local
+  storage on one node, or switch to MySQL using `feature/mysql-schema`, which
+  then needs its full end-to-end test.
+- The mirror endpoint's table replace runs in one SQLite transaction, so
+  parents never see a half-written table.
+- **Venue: SQLite** on the venue PC's local disk.
+- The agent works in terms of table rows (like the snapshot format), not
+  database files, so the two sides stay independent of each other's storage.
 
 ## Depends on
 
-- **The MySQL branch (`feature/mysql-schema`)**: the MySQL schema files plus
-  fixes to `db_compare_completed()` (results polling) and drop-worst-heat
-  scoring. It has **never been run end to end on MySQL**, so a full test (setup,
-  racers, schedule, results, standings, voting) is a prerequisite.
+- **Mirror image built from the fork.** The mirror endpoint and vote export are
+  fork code, so K3s runs an image built from the fork's
+  `installer/docker/Dockerfile`, not upstream's `derbynet_server:v11.0`.
 
 - **A separate fix: permission checks on `query.ballot.results` and
   `query.award.list`.** Today neither checks permissions, so anyone who can
@@ -219,9 +227,9 @@ venue-only settings such as photo directories or timer configuration.
   on the voter identifier, so a mirror that comes back empty can't wipe the
   venue's votes. Deletions only flow from the venue to the mirror.
 - The mirror's DerbyNet runs as **exactly one replica**, because voters are
-  identified by their PHP session.
-- **PHP sessions on the mirror must survive the container moving** (stored in
-  MySQL, or in a session store that works on the share). Otherwise a reschedule
+  identified by their PHP session and the database is a single SQLite file.
+- **PHP sessions on the mirror must survive the pod moving** (for example, a
+  session directory on the mirror's persistent volume). Otherwise a reschedule
   mid-event lets parents vote again under a new session. The method is left to
   the builder.
 
