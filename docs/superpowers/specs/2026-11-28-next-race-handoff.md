@@ -40,7 +40,12 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
 
 ## Venue network
 
-- **Router:** the **PortableNet GL-AR750** (decided 2026-11-29). It becomes
+- **Router:** the **PortableNet GL-AR750** (decided 2026-11-29). **Flashed
+  2026-11-29** with OpenWrt 24.10.5, hostname `derby-router`. MACs: WAN
+  94:83:c4:14:54:1a, LAN 94:83:c4:14:54:1b. Claude reaches it over SSH (key
+  `derby-router`, port 2222) while its WAN is on Old Stone's Trusted network.
+  Its config and image notes are in the infrastructure repo at
+  `shared/configs/openwrt-derby-router/`. It becomes
   dedicated derby hardware. The travel unit stays for travel. See below for
   how to tell them apart.
 - **Proposed setup (Claude's proposal, not yet agreed):** flash vanilla OpenWrt
