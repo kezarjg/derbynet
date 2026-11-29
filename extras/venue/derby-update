@@ -1,0 +1,86 @@
+#!/bin/bash
+#
+# derby-update: install or update the fork's DerbyNet server on the venue PC.
+#
+# Builds come from GitHub releases of github.com/kezarjg/derbynet (see
+# .github/workflows/venue-server-deb.yml).  Every path and URL below can be
+# overridden through the environment, which is how the tests run it.
+#
+# Usage: derby-update [--status]
+
+DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
+DERBY_CACHE_DIR="${DERBY_CACHE_DIR:-/var/cache/derby-update}"
+DERBY_BACKUP_DIR="${DERBY_BACKUP_DIR:-/var/backups/derbynet}"
+DERBY_DATA_DIRS="${DERBY_DATA_DIRS:-/var/lib/derbynet /var/www/html/derbynet/local}"
+DERBY_LOCAL_URL="${DERBY_LOCAL_URL:-http://localhost/derbynet}"
+DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
+
+DEB_ASSET="derbynet-server-venue.deb"
+
+# asset_url TAG FILE: download URL for FILE in release TAG ("latest" allowed).
+asset_url() {
+  if [ "$1" = "latest" ]; then
+    echo "$DERBY_RELEASE_BASE/latest/download/$2"
+  else
+    echo "$DERBY_RELEASE_BASE/download/$1/$2"
+  fi
+}
+
+# fetch_release TAG DESTDIR: download and verify the server .deb.
+# Prints the .deb path on success; on any failure removes partial files and
+# returns 1.
+fetch_release() {
+  local tag="$1" dest="$2"
+  local deb="$dest/$DEB_ASSET" sum="$dest/$DEB_ASSET.sha256"
+  if curl -fsSL -o "$deb" "$(asset_url "$tag" "$DEB_ASSET")" \
+     && curl -fsSL -o "$sum" "$(asset_url "$tag" "$DEB_ASSET.sha256")" \
+     && (cd "$dest" && sha256sum --quiet -c "$DEB_ASSET.sha256" >/dev/null 2>&1); then
+    rm -f "$sum"
+    echo "$deb"
+    return 0
+  fi
+  rm -f "$deb" "$sum"
+  echo "derby-update: download or checksum failed for release '$tag'" >&2
+  return 1
+}
+
+# deb_version FILE: the Version field of a .deb.
+deb_version() {
+  dpkg-deb -f "$1" Version
+}
+
+# installed_version: installed derbynet-server version, or empty if none.
+installed_version() {
+  dpkg-query -W -f='${Version}' derbynet-server 2>/dev/null || true
+}
+
+cmd_status() {
+  local tmp deb latest="unavailable" installed
+  installed="$(installed_version)"
+  tmp="$(mktemp -d)"
+  if deb="$(fetch_release latest "$tmp" 2>/dev/null)"; then
+    latest="$(deb_version "$deb")"
+  fi
+  rm -rf "$tmp"
+  echo "installed: ${installed:-none}"
+  echo "latest: $latest"
+  echo "recent backups:"
+  # shellcheck disable=SC2012  # names are our own timestamped files
+  ls -1t "$DERBY_BACKUP_DIR"/derbynet-*.tar.gz 2>/dev/null | head -3 | sed 's/^/  /' || true
+}
+
+usage() {
+  echo "Usage: derby-update [--status]" >&2
+}
+
+main() {
+  set -euo pipefail
+  case "${1:-}" in
+    --status) cmd_status ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
