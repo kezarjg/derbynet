@@ -3,6 +3,7 @@
 require_once('inc/data.inc');
 require_once('inc/kiosks.inc');
 require_once('inc/permissions.inc');
+require_once('inc/mirror.inc');
 require_once('inc/servername.inc');
 
 if (!isset($_GET['address']) && !isset($_GET['page'])) {
@@ -17,6 +18,16 @@ if (!isset($_GET['address']) && !isset($_GET['page'])) {
 
 session_write_close();
 
+
+// On a mirror, standings kiosks show ranked results and winners, so they need
+// the same permission as standings.php; other kiosks stay open.
+function require_mirror_release_for_standings($page) {
+  if (mirror_mode() && strpos(basename($page), 'standings') === 0 &&
+      !mirror_results_released()) {
+    header('Location: login.php');
+    exit(0);
+  }
+}
 
 $g_kiosk_parameters_string = '';
 function kiosk_parameters() {
@@ -48,11 +59,13 @@ if (isset($_GET['page'])) {
   }
 
   $g_kiosk_parameters_string = isset($_GET['parameters']) ? $_GET['parameters'] : '{}';
+  require_mirror_release_for_standings($page);
   require($page);
 } else {
   $g_kiosk_address = address_for_current_kiosk();
   $kpage = kiosk_page($g_kiosk_address);
   $g_kiosk_parameters_string = $kpage['parameters'];
+  require_mirror_release_for_standings($kpage['page']);
   require($kpage['page']);
 }
 ?>

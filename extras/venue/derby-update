@@ -175,20 +175,41 @@ health_check() {
   return 1
 }
 
-# self_update TAG: refresh this script from the same release, if it changed.
-self_update() {
-  local tmp
+# refresh_asset TAG NAME: download NAME from the release and install it to
+# $DERBY_SBIN if it differs.  Returns 0 and sets REFRESH_CHANGED=1 when the
+# installed copy changed, 0 with REFRESH_CHANGED=0 when it didn't, 1 when the
+# download failed.
+refresh_asset() {
+  local tmp rc=0
+  REFRESH_CHANGED=0
   tmp="$(mktemp)"
-  if curl -fsSL -o "$tmp" "$(asset_url "$1" derby-update)" 2>/dev/null && [ -s "$tmp" ]; then
-    if ! cmp -s "$tmp" "$DERBY_SBIN/derby-update"; then
+  if curl -fsSL -o "$tmp" "$(asset_url "$1" "$2")" 2>/dev/null && [ -s "$tmp" ]; then
+    if ! cmp -s "$tmp" "$DERBY_SBIN/$2"; then
       mkdir -p "$DERBY_SBIN"
-      install -m 0755 "$tmp" "$DERBY_SBIN/derby-update"
-      echo "updated $DERBY_SBIN/derby-update"
+      install -m 0755 "$tmp" "$DERBY_SBIN/$2"
+      echo "updated $DERBY_SBIN/$2"
+      REFRESH_CHANGED=1
     fi
   else
-    echo "derby-update: could not refresh derby-update itself (continuing)" >&2
+    rc=1
   fi
   rm -f "$tmp"
+  return $rc
+}
+
+# self_update TAG: refresh this script and the mirror agent from the same
+# release, if they changed.  Neither failing fails the update.  A changed
+# agent is restarted only if it is running (try-restart).
+self_update() {
+  refresh_asset "$1" derby-update ||
+    echo "derby-update: could not refresh derby-update itself (continuing)" >&2
+  if refresh_asset "$1" derby-mirror; then
+    if [ "$REFRESH_CHANGED" = 1 ]; then
+      systemctl try-restart derby-mirror || echo "derby-update: could not restart derby-mirror (continuing)" >&2
+    fi
+  else
+    echo "derby-update: could not refresh derby-mirror (continuing)" >&2
+  fi
 }
 
 # install_deb FILE: apt-get install a server .deb, keeping DerbyNet's setup

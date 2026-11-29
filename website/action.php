@@ -55,6 +55,15 @@ $in_json = $inc != 'timer-message' && (strpos($inc, 'snapshot') === false)
            // These are to provide an error message for older derby-timer.jar
            && $inc != 'login' && $inc != 'roles';
 
+if ($is_action && mirror_mode() && !mirror_action_allowed($inc)) {
+  // Refuse before anything else, and without echoing any POST fields.
+  header('Content-Type: application/json; charset=utf-8');
+  json_not_authorized();
+  echo json_encode($json_out, JSON_PRETTY_PRINT);
+  echo "\n";
+  exit(0);
+}
+
 if ($in_json) {
   header('Content-Type: application/json; charset=utf-8');
 } else {
@@ -64,6 +73,10 @@ if ($in_json) {
 
 if (substr($inc, -7) != '.nodata') {
   require_once('inc/data.inc');
+  if (mirror_mode()) {
+    // Now that the database is open, apply the release switch.
+    mirror_force_permissions();
+  }
   // We can close the session for writing except for these three that might
   // perform some write to $_SESSION.
   if (strstr($inc, 'ballot.get') === false &&
@@ -78,11 +91,16 @@ if ($is_action) {
   foreach ($_POST as $attr => $val) {
     $args[$attr] = $attr == 'password' ? '...' : $val;
   }
-  json_out('action', $args);
+  $is_mirror_action = strpos($args['action'], 'mirror.') === 0;
+  // mirror.* actions carry the shared token and bulk payloads: neither is
+  // echoed in the response or recorded in ActionHistory.
+  if (!$is_mirror_action) {
+    json_out('action', $args);
+  }
   json_out('outcome', array('summary' => 'in-progress',
                             'code' => 'in-progress',
                             'description' => 'No outcome defined.'));
-  if (isset($db) &&
+  if (isset($db) && !$is_mirror_action &&
       !($args['action'] == 'timer-message' && $args['message'] == 'HEARTBEAT') &&
       array_search($args['action'], array('role.login', 'vote.cast', 'replay-message')) === false) {
     record_action($args);

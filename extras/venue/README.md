@@ -69,10 +69,44 @@ in `/var/lib/derbynet-timer` grow by about 1 KB a minute.
 - **Updates need GitHub,** so update at home. A school's web filter may block
   `github.com`.
 
+## Mirror agent
+
+`derby-mirror` is a PHP CLI agent (installed to `/usr/local/sbin`, run by the
+`derby-mirror` systemd service) that copies the race to the public read-only
+mirror and brings votes cast on the mirror back into the venue database. The
+venue stays the authority. It needs php-cli with pdo_sqlite, which the
+`derbynet-server` package already pulls in. `derby-bootstrap` installs it and
+`derby-update` refreshes it, restarting the service only if it was running.
+
+The service stays inactive until `/etc/derby-mirror.conf` exists. Create it as
+root with mode 0600:
+
+```
+mirror_url = "https://mirror.example.org/derbynet"
+token = "the-shared-secret"
+public_url = "https://derby.example.org"
+; optional
+; venue_config_dir = "/var/www/html/derbynet/local"
+; state_dir = "/var/lib/derby-mirror"
+; website_dir = "/var/www/html/derbynet"
+```
+
+Quote the `token` value: PHP's `parse_ini_file` mangles unquoted special
+characters (`!`, `&`, `=`, `$` and others).
+
+| Command | What it does |
+| --- | --- |
+| `sudo systemctl start derby-mirror` | Starts the agent (after the config exists). |
+| `sudo systemctl stop derby-mirror` | Stops it. |
+| `systemctl status derby-mirror` | Shows whether it is running. |
+| `sudo derby-mirror --status` | Shows the agent's sync state. |
+| `sudo derby-mirror --once` | Runs a single sync and exits. |
+| `sudo derby-mirror --clear-votes` | Clears the votes on the mirror first, then on the venue. It takes the agent lock, so it waits up to a minute for a running sync to finish. |
+
 ## Tests
 
 ```
-bats extras/venue/tests && shellcheck extras/venue/derby-update extras/venue/derby-bootstrap
+bats extras/venue/tests && shellcheck extras/venue/derby-update extras/venue/derby-bootstrap && php -l extras/venue/derby-mirror
 ```
 
 Every path and URL can be overridden with `DERBY_*` environment variables

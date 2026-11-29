@@ -89,6 +89,29 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# write_mirror_service: systemd unit for the mirror agent.  Runs as root
+# because it reads the root-only /etc/derby-mirror.conf and writes the venue
+# database.  Stays inactive until that config exists.
+write_mirror_service() {
+  mkdir -p "$DERBY_SYSTEMD"
+  cat > "$DERBY_SYSTEMD/derby-mirror.service" <<'UNIT'
+[Unit]
+Description=DerbyNet mirror agent (venue to cloud)
+After=network-online.target nginx.service
+Wants=network-online.target
+ConditionPathExists=/etc/derby-mirror.conf
+
+[Service]
+User=root
+ExecStart=/usr/local/sbin/derby-mirror
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
 main() {
   set -euo pipefail
   export DEBIAN_FRONTEND=noninteractive
@@ -101,11 +124,22 @@ main() {
   curl -fsSL -o "$DERBY_SBIN/derby-update" "$DERBY_RELEASE_BASE/latest/download/derby-update"
   chmod 0755 "$DERBY_SBIN/derby-update"
   "$DERBY_SBIN/derby-update"
+  # derby-update's self_update may already have installed it; a release without
+  # the asset must not fail the bootstrap
+  if curl -fsSL -o "$DERBY_SBIN/derby-mirror.new" "$DERBY_RELEASE_BASE/latest/download/derby-mirror"; then
+    install -m 0755 "$DERBY_SBIN/derby-mirror.new" "$DERBY_SBIN/derby-mirror"
+  else
+    echo "derby-bootstrap: could not download derby-mirror (continuing)" >&2
+  fi
+  rm -f "$DERBY_SBIN/derby-mirror.new"
   write_timer_conf
   id derbytimer >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --groups dialout derbytimer
   write_timer_service
+  write_mirror_service
   systemctl daemon-reload
   systemctl enable derbynet-timer
+  # inactive until /etc/derby-mirror.conf exists (ConditionPathExists)
+  systemctl enable derby-mirror
   systemctl restart derbynet-timer
   "$DERBY_SBIN/derby-update" --status
 }

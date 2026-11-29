@@ -76,3 +76,16 @@ setup() {
   grep -qx 'WorkingDirectory=/var/lib/derbynet-timer' "$f"
   grep -qx 'WantedBy=multi-user.target' "$f"
 }
+
+@test "write_mirror_service runs the agent as root, only once its config exists" {
+  export DERBY_SYSTEMD="$BATS_TEST_TMPDIR/systemd"
+  write_mirror_service
+  f="$DERBY_SYSTEMD/derby-mirror.service"
+  grep -qx 'ExecStart=/usr/local/sbin/derby-mirror' "$f"
+  grep -qx 'ConditionPathExists=/etc/derby-mirror.conf' "$f"
+  grep -qx 'Restart=always' "$f"
+  grep -qx 'RestartSec=5' "$f"
+  grep -qx 'After=network-online.target nginx.service' "$f"
+  grep -qx 'User=root' "$f"
+  grep -qx 'WantedBy=multi-user.target' "$f"
+}

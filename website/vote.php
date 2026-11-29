@@ -3,6 +3,18 @@
 require_once('inc/data.inc');
 require_once('inc/authorize.inc');
 session_write_close();
+require_once('inc/mirror.inc');
+
+// At the venue, parents vote on the public mirror instead, once the sync agent
+// has recorded where it is.
+if (!mirror_mode()) {
+  $mirror_public_url = trim((string) read_raceinfo('mirror-public-url', ''));
+  if ($mirror_public_url != '') {
+    header('Location: '.rtrim($mirror_public_url, '/').'/vote.php', true, 302);
+    exit(0);
+  }
+}
+
 require_once('inc/banner.inc');
 require_once('inc/photo-config.inc');
 require_once('inc/awards.inc');
