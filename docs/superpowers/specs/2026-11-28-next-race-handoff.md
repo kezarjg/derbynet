@@ -97,11 +97,30 @@ The mirror is a public read-only copy of DerbyNet at
   `configmap.yaml` and `secret-mirror-token.sops.yaml`. The Deployment is
   committed at replicas 0. Mirror data lives in the `mirror/` subfolder of the
   PVC `derbynet-data`. Last year's events at the volume root are untouched.
+- **Final review fixes (2026-11-30, not yet released or applied):** fork
+  branch `feature/mirror`, infrastructure branch `derby-mirror`. The mirror
+  now answers only the public queries and pages; the agent runs as the
+  `derbymirror` user, recovers by itself from an empty mirror or a venue event
+  switch, and photos no longer hold up results. After releasing: re-run
+  `derby-bootstrap` on the venue PC (new user and unit; it makes
+  `/etc/derby-mirror.conf` `0640 root:derbymirror`), apply the ConfigMap and
+  Deployment and roll out the new mirror image. Details:
+  `.superpowers/sdd/2026-11-29-venue-cloud-mirror/final-fix-report.md` in the
+  fork worktree.
 - **Switch the mirror on for race day:**
   1. `kubectl --context sh-k3s -n apps scale deploy/derbynet --replicas=1`
-  2. On the venue PC: `sudo systemctl start derby-mirror`
-- **Switch it off afterwards:** `sudo systemctl stop derby-mirror`, then scale
-  the Deployment to 0.
+  2. On the venue PC: `sudo systemctl enable --now derby-mirror`
+- **Switch it off afterwards:** `sudo systemctl disable --now derby-mirror`
+  (`derby-bootstrap` enables the unit, so a plain `stop` would start it again
+  at the next boot), then scale the Deployment to 0.
+- **If the mirror loses its data** (pod rescheduled onto an empty volume,
+  database deleted): nothing to do. The mirror's database gets a new random
+  instance id when the agent's next push rebuilds it; the agent sees the id
+  change and sends every table and photo again within a few rounds (photos at
+  about 3 s per round). Votes already at the venue are kept. Only if that
+  doesn't happen (check `sudo derby-mirror --status` and
+  `journalctl -u derby-mirror`) run
+  `sudo -u derbymirror derby-mirror --once --force-all`.
 - **Applying manifests:** applying the whole `deployment.yaml` re-applies the
   PVC and prints an immutable-field error (existing drift). Apply the
   Deployment, ConfigMap and Secret documents, or ignore that one error.
@@ -110,8 +129,9 @@ The mirror is a public read-only copy of DerbyNet at
   don't update on their own.
 - **Token:** sops-encrypted in the infrastructure repo
   (`secret-mirror-token.sops.yaml`). On the venue PC it is in
-  `/etc/derby-mirror.conf` (0600, root; keys `mirror_url`, `public_url`,
-  `token`, all quoted).
+  `/etc/derby-mirror.conf` (keys `mirror_url`, `public_url`, `token`, all
+  quoted; 0600 root today, `0640 root:derbymirror` once `derby-bootstrap` is
+  re-run with the fixes).
 - **Vote redirect:** while the agent runs, the venue's `vote.php` redirects to
   the mirror (RaceInfo key `mirror-public-url`, written by the agent). If the
   mirror is off but that key remains, the venue's vote page redirects to an
@@ -121,9 +141,14 @@ The mirror is a public read-only copy of DerbyNet at
   ceremony. Unticking hides them again within seconds.
 - **Clear votes** (for example after a rehearsal): `sudo derby-mirror
   --clear-votes` on the venue PC. It clears the mirror first, then the venue,
-  and waits for the agent's lock.
+  and waits up to 60 s for the agent's lock (a running sync).
 - **Status and logs:** `sudo derby-mirror --status`;
-  `journalctl -u derby-mirror`.
+  `journalctl -u derby-mirror`. `--status` shows `state` (`running` from the
+  moment the agent starts and during each round, then `ok` or `failing`),
+  `started`, `last_attempt`, the last round's `ok`/`error`/`tables_sent`, and
+  the photo step separately (`photos_sent`, `photos_pending`,
+  `photos_given_up`, `photo_error`). Photo errors never make `ok` false. It
+  says "never run" only if the agent has never started.
 - **Live test 2026-11-30 passed:** pages served, data synced in seconds,
   standings hidden, logins and tokenless sync refused, 235 photos uploaded
   (about 2 per second), and a vote on the mirror reached the venue. All test
@@ -131,12 +156,15 @@ The mirror is a public read-only copy of DerbyNet at
 - **Before race day:** the venue's DerbyNet was switched to the `2026/Pack166`
   event at 16:11 on 2026-11-29, through setup (not by Claude). Switch it back to
   `2027/Pack166` in `setup.php`. The mirror shows whichever event the venue runs.
-- **Open items from the live test** (for the final review fix wave):
-  - Photo uploads run inside a sync round, so a big photo batch delays result
-    sync (the first sync took about 70 s).
-  - `derby-update`'s backup can fail intermittently because the `sqlite3` CLI
-    has no busy timeout.
-  - Backups stage in tmpfs `/tmp`, which is tight on a 2 GB box.
+  With the fixes, the agent notices the switch on its next round (the
+  database path or its RaceInfo `mirror-venue-id` changed): it logs
+  `VENUE DATABASE CHANGED`, clears the mirror's votes (they belong to
+  `2026/Pack166`, which already has every vote pulled until then), and sends
+  `2027/Pack166` in full, tables and photos. No manual step; the 2026 votes
+  are never merged into 2027.
+- **Open items from the live test:** fixed in the final review wave (photo
+  budget per round; backup busy timeout with a retry; backups staged on the
+  backup disk after a free-space check; restore stops the agent and php-fpm).
 
 ## Upstream contributions (2026-11-29)
 
