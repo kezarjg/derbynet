@@ -1,8 +1,8 @@
 # Next-race architecture: where we left off
 
 Date: 2026-11-28
-Branch: `feature/venue-mirror` (design docs only, no code yet)
-Last updated: 2026-11-29 (evening)
+Branch: `feature/venue-mirror` (design docs and plan; the mirror code is merged into the fork's master)
+Last updated: 2026-11-30
 
 ## Designs awaiting approval
 
@@ -24,8 +24,11 @@ approved, the next step is an implementation plan (superpowers:writing-plans).
    user posts it.
 2. ~~Build DerbyNet on the venue PC~~ **done 2026-11-29:** see "DerbyNet on
    the venue PC".
-3. **Next:** implement the mirror (the design is awaiting approval).
-4. Implement the replay recorder.
+3. ~~Implement the mirror~~ **done 2026-11-30:** implemented and live-tested
+   (see "The venue cloud mirror"). Still pending: the final review fixes,
+   pushing the infrastructure branch `derby-mirror`, and a test on the school
+   network.
+4. **Next:** implement the replay recorder.
 5. Brainstorm the onn Google TV kiosk app (auto-launch, auto-connect, driven
    from the coordinator's station).
 
@@ -78,6 +81,62 @@ All records are in the infrastructure repo, branch `derby-router`:
   choose the existing `2027/Pack166` event, set new role passwords, and add the Timer password to `/etc/derbynet.conf` if one is set.
 - To release a build: merge into `venue` and push. On the box, run
   `sudo derby-update`.
+
+## The venue cloud mirror (2026-11-30)
+
+The mirror is a public read-only copy of DerbyNet at
+`derbynet.scoutbarn.org`, fed by an agent on the venue PC.
+
+- **Code:** merged into the fork's master (PRs #4-#7) and released. The venue
+  PC runs `derbynet-server` 11.0-1900+kezar.6013162. Mirror image:
+  `ghcr.io/kezarjg/derbynet-mirror:venue-1900-6013162` (public). Its Dockerfile
+  is pinned to `alpine:3.23` because that release's default PHP is 8.4.
+- **K3s:** infrastructure repo, branch `derby-mirror` (commits ca687f9 and
+  c25aa40, **not pushed yet**). Files are in
+  `slate-hill/configs/k3s/apps/derbynet/`: `deployment.yaml`,
+  `configmap.yaml` and `secret-mirror-token.sops.yaml`. The Deployment is
+  committed at replicas 0. Mirror data lives in the `mirror/` subfolder of the
+  PVC `derbynet-data`. Last year's events at the volume root are untouched.
+- **Switch the mirror on for race day:**
+  1. `kubectl --context sh-k3s -n apps scale deploy/derbynet --replicas=1`
+  2. On the venue PC: `sudo systemctl start derby-mirror`
+- **Switch it off afterwards:** `sudo systemctl stop derby-mirror`, then scale
+  the Deployment to 0.
+- **Applying manifests:** applying the whole `deployment.yaml` re-applies the
+  PVC and prints an immutable-field error (existing drift). Apply the
+  Deployment, ConfigMap and Secret documents, or ignore that one error.
+  ConfigMap and Secret changes need
+  `kubectl -n apps rollout restart deploy/derbynet`, because subPath mounts
+  don't update on their own.
+- **Token:** sops-encrypted in the infrastructure repo
+  (`secret-mirror-token.sops.yaml`). On the venue PC it is in
+  `/etc/derby-mirror.conf` (0600, root; keys `mirror_url`, `public_url`,
+  `token`, all quoted).
+- **Vote redirect:** while the agent runs, the venue's `vote.php` redirects to
+  the mirror (RaceInfo key `mirror-public-url`, written by the agent). If the
+  mirror is off but that key remains, the venue's vote page redirects to an
+  unavailable site. Delete the key, or start the agent.
+- **Release standings:** the DerbyNet settings page has a checkbox, "Release
+  standings and award winners to the mirror". Tick it after the awards
+  ceremony. Unticking hides them again within seconds.
+- **Clear votes** (for example after a rehearsal): `sudo derby-mirror
+  --clear-votes` on the venue PC. It clears the mirror first, then the venue,
+  and waits for the agent's lock.
+- **Status and logs:** `sudo derby-mirror --status`;
+  `journalctl -u derby-mirror`.
+- **Live test 2026-11-30 passed:** pages served, data synced in seconds,
+  standings hidden, logins and tokenless sync refused, 235 photos uploaded
+  (about 2 per second), and a vote on the mirror reached the venue. All test
+  changes were reverted.
+- **Before race day:** the venue's DerbyNet was switched to the `2026/Pack166`
+  event at 16:11 on 2026-11-29, through setup (not by Claude). Switch it back to
+  `2027/Pack166` in `setup.php`. The mirror shows whichever event the venue runs.
+- **Open items from the live test** (for the final review fix wave):
+  - Photo uploads run inside a sync round, so a big photo batch delays result
+    sync (the first sync took about 70 s).
+  - `derby-update`'s backup can fail intermittently because the `sqlite3` CLI
+    has no busy timeout.
+  - Backups stage in tmpfs `/tmp`, which is tight on a 2 GB box.
 
 ## Upstream contributions (2026-11-29)
 
