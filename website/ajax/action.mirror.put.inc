@@ -3,12 +3,18 @@
 //
 // $_POST['payload'] is JSON:
 //   {"tables": [{"table": T, "columns": [...], "rows": [[...], ...]}, ...],
-//    "raceinfo": {key: value, ...},
+//    "raceinfo": {key: value or null, ...},
 //    "photo_dirs": {"racers": <venue path>, "cars": <venue path>}}
 //
 // Requires the X-Derby-Mirror-Token header.  Only tables in MIRROR_TABLES and
-// RaceInfo keys in MIRROR_RACEINFO_KEYS are touched.  Voters and Votes are
-// never replaced; Votes for awards no longer on the ballot are removed.
+// RaceInfo keys in MIRROR_RACEINFO_KEYS are touched; a key sent as null is
+// deleted (the venue no longer has it).  Voters and Votes are never replaced;
+// Votes for awards no longer on the ballot are removed.
+//
+// The response carries "instance": this mirror database's random id (RaceInfo
+// MIRROR_INSTANCE_KEY, made when the schema is built, never set by the venue).
+// When it changes, the venue's agent knows the mirror lost its data and
+// re-sends everything.
 
 require_once('inc/mirror.inc');
 require_once('inc/sql-script.inc');
@@ -75,6 +81,10 @@ if (!mirror_token_ok()) {
         write_raceinfo('photo-directory', mirror_photo_base_dir().'/racers');
         write_raceinfo('car-photo-directory', mirror_photo_base_dir().'/cars');
       }
+    }
+    // (Also for a mirror database made before instance ids existed.)
+    if ($ok && !read_raceinfo(MIRROR_INSTANCE_KEY)) {
+      write_raceinfo(MIRROR_INSTANCE_KEY, bin2hex(random_bytes(16)));
     }
     // Directories are only (re)established when missing; the venue never
     // supplies the mirror's own directories.
@@ -159,7 +169,12 @@ if (!mirror_token_ok()) {
         }
 
         foreach ($raceinfo as $key => $value) {
-          if (in_array($key, MIRROR_RACEINFO_KEYS, true)) {
+          if (!in_array($key, MIRROR_RACEINFO_KEYS, true)) {
+            continue;
+          }
+          if ($value === null) {
+            delete_from_raceinfo($key);
+          } else {
             write_raceinfo($key, $value);
           }
         }
@@ -173,6 +188,7 @@ if (!mirror_token_ok()) {
         $db->commit();
         json_success();
         json_out('replaced', $replaced);
+        json_out('instance', (string) read_raceinfo(MIRROR_INSTANCE_KEY, ''));
       } catch (PDOException $p) {
         if ($db->inTransaction()) {
           $db->rollBack();

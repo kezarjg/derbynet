@@ -8,6 +8,10 @@
 require_once('inc/permissions.inc');
 require_once('inc/mirror-constants.inc');
 
+// RaceInfo key holding this mirror database's random id (see
+// action.mirror.put.inc).  Mirror-local: never in MIRROR_RACEINFO_KEYS.
+define('MIRROR_INSTANCE_KEY', 'mirror-instance');
+
 // The only actions a mirror accepts.  Queries stay readable.
 define('MIRROR_ALLOWED_ACTIONS',
        array('vote.cast', 'mirror.put', 'mirror.photo', 'mirror.clear-votes'));

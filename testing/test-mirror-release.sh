@@ -94,6 +94,16 @@ put '{"raceinfo":{"mirror-release-results":"0"}}' | check_jsuccess
 [ "`mirror_db 'SELECT COUNT(*) FROM Awards WHERE racerid <> 0'`" = 0 ] \
     || test_fails "raceinfo-only unrelease left winners in Awards"
 
+# The venue no longer has the key at all (sent as null): not released
+put "{\"raceinfo\":{\"mirror-release-results\":\"1\"},${PAYLOAD_AWARDS#\{}" | check_jsuccess
+[ "`status_of standings.php`" = 200 ] || test_fails "setup: standings.php should be 200 when released"
+put "{\"raceinfo\":{\"mirror-release-results\":null},${PAYLOAD_AWARDS#\{}" | check_jsuccess
+expect_hidden
+[ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemkey = 'mirror-release-results'"`" = 0 ] \
+    || test_fails "a null release key should be deleted"
+[ "`mirror_db 'SELECT COUNT(*) FROM Awards WHERE racerid <> 0'`" = 0 ] \
+    || test_fails "winners kept after the release key was removed"
+
 # --- Mirror: no winner names through queries while unreleased ---
 mirror_db "INSERT OR REPLACE INTO RaceInfo(itemkey, itemvalue) VALUES ('current_award_key', 'award-1'), ('reveal_current_award', '1')"
 curl_getj "action.php?query=award.current" | grep -q "Winnerson" && test_fails "award.current leaks winner"
