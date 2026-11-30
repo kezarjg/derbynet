@@ -36,6 +36,11 @@ agent() { php "$AGENT" --config "$AGENT_DIR/derby-mirror.conf" "$@"; }
 tables_sent() { agent --status | jq -r '.tables_sent | length'; }
 sent_names() { agent --status | jq -r '.tables_sent | join(",")'; }
 racer_count() {  # $1 = base url
+    if [ "$1" = "$MIRROR_URL" ]; then
+        # The mirror doesn't answer racer.list
+        mirror_db 'SELECT COUNT(*) FROM RegistrationInfo'
+        return
+    fi
     # Cookie jars are shared by host, not port, so keep the mirror's session
     # out of the venue login's jar.
     curl -s -b "$AGENT_DIR/q.cookies" -c "$AGENT_DIR/q.cookies" "$1/action.php?query=racer.list" | jq '.racers | length'

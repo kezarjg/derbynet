@@ -97,12 +97,10 @@ put '{"raceinfo":{"mirror-release-results":"0"}}' | check_jsuccess
 # --- Mirror: no winner names through queries while unreleased ---
 mirror_db "INSERT OR REPLACE INTO RaceInfo(itemkey, itemvalue) VALUES ('current_award_key', 'award-1'), ('reveal_current_award', '1')"
 curl_getj "action.php?query=award.current" | grep -q "Winnerson" && test_fails "award.current leaks winner"
-# The roster (names) is public; what must not leak is who won.  snapshot.get
-# is XML-wrapped JSON, so extract the Awards rows' racerid values.
+# snapshot.get (the whole database) isn't served on the mirror at all
 SNAPSHOT=`curl -s "$MIRROR_URL/action.php?query=snapshot.get"`
-echo "$SNAPSHOT" | grep -q "Best Paint" || test_fails "snapshot.get should still list the award"
-AWARD_RACERIDS=`echo "$SNAPSHOT" | sed -n '/"table": "Awards"/,/"table": "BallotAwards"/p' \
-                | grep '"racerid"' | tr -d ' ,' | sort -u`
-[ "$AWARD_RACERIDS" = '"racerid":0' ] || test_fails "snapshot.get Awards racerid not all 0: $AWARD_RACERIDS"
+echo "$SNAPSHOT" | grep -q "Winnerson" && test_fails "snapshot.get leaks winner"
+echo "$SNAPSHOT" | jq -e '.outcome.code == "notauthorized"' >/dev/null \
+    || test_fails "snapshot.get should be refused on the mirror"
 
 echo "test-mirror-release: OK"

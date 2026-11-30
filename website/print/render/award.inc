@@ -29,8 +29,10 @@ if (!is_subclass_of(document_class(), 'PrintableAwardDocument')) {
                        'Awards.awardtypeid = AwardTypes.awardtypeid');
 
   $sql = $base_sql;
-  if (($_GET['ids'])) {
-    $sql = $sql.' WHERE awardid IN ('.$_GET['ids'].',0)';
+  if (!empty($_GET['ids'])) {
+    // Award ids are integers; anything else in the list is dropped (never SQL)
+    $ids = array_map('intval', explode(',', $_GET['ids']));
+    $sql = $sql.' WHERE awardid IN ('.implode(',', $ids).',0)';
   // } else if (isset($_GET['where'])) {
   // $sql = $sql.' WHERE '.$_GET['where'];
   }

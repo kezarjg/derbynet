@@ -156,7 +156,10 @@ if ($two_columns) {
 // *********** After ***************
 $need_spacer = make_link_button('Present Awards', 'awards-presentation.php', PRESENT_AWARDS_PERMISSION, 'after_button');
 $need_spacer = make_link_button('Standings', 'standings.php', VIEW_AWARDS_PERMISSION, 'after_button') || $need_spacer;
-$need_spacer = make_link_button('Export Results', 'export.php', VIEW_RACE_RESULTS_PERMISSION, 'after_button') || $need_spacer;
+// (The public mirror serves neither export page.)
+if (!mirror_mode()) {
+  $need_spacer = make_link_button('Export Results', 'export.php', VIEW_RACE_RESULTS_PERMISSION, 'after_button') || $need_spacer;
+}
 
 $need_spacer = make_link_button('Retrospective', 'history.php', SET_UP_PERMISSION, 'after_button') || $need_spacer;
 
@@ -164,12 +167,15 @@ make_spacer_if($need_spacer);
 
 // *********** Other ***************
 make_link_button('Printables', 'print.php', ASSIGN_RACER_IMAGE_PERMISSION, 'other_button');
-make_link_button('About', 'about.php', -1, 'other_button');
+// The public mirror has no About page and no logins.
+if (!mirror_mode()) {
+  make_link_button('About', 'about.php', -1, 'other_button');
 
-if (@$_SESSION['role']) {
-  make_link_button('Log out', 'login.php?logout', -1, 'other_button');
-} else {
-  make_link_button('Log in', 'login.php', -1, 'other_button');
+  if (@$_SESSION['role']) {
+    make_link_button('Log out', 'login.php?logout', -1, 'other_button');
+  } else {
+    make_link_button('Log in', 'login.php', -1, 'other_button');
+  }
 }
 
 echo "</div>\n";  // block_buttons

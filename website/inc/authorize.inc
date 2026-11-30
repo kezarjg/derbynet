@@ -1,4 +1,5 @@
 <?php
+require_once('inc/mirror-gate.inc');
 require_once('inc/permissions.inc');
 require_once('inc/roles.inc');
 require_once('inc/mirror.inc');

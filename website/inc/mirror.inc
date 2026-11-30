@@ -57,6 +57,54 @@ function mirror_action_allowed($action) {
   return in_array($action, MIRROR_ALLOWED_ACTIONS, true);
 }
 
+// $params: the request's GET parameters.  A query is allowed only if it's in
+// MIRROR_PUBLIC_QUERIES and carries exactly the parameter values listed there.
+function mirror_query_allowed($query, $params) {
+  if (!is_string($query) || !array_key_exists($query, MIRROR_PUBLIC_QUERIES)) {
+    return false;
+  }
+  foreach (MIRROR_PUBLIC_QUERIES[$query] as $name => $value) {
+    if (!isset($params[$name]) || $params[$name] !== $value) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The file name of the page this request is running, e.g. "index.php": the
+// first included file that sits in the website directory (a server's
+// auto_prepend_file lives elsewhere).  Empty if there's none.
+function mirror_current_page() {
+  $website_dir = dirname(__DIR__);
+  foreach (get_included_files() as $file) {
+    if (dirname($file) == $website_dir) {
+      return basename($file);
+    }
+  }
+  return '';
+}
+
+// In mirror mode, refuse (403) any page not in MIRROR_PUBLIC_PAGES, and a
+// kiosk.php request without an explicit page (which would register a kiosk).
+// Called from inc/mirror-gate.inc.
+function mirror_gate_page() {
+  if (PHP_SAPI == 'cli' || !mirror_mode()) {
+    return;
+  }
+  $page = mirror_current_page();
+  if (in_array($page, MIRROR_PUBLIC_PAGES, true) &&
+      ($page != 'kiosk.php' || isset($_GET['page']))) {
+    return;
+  }
+  http_response_code(403);
+  header('Content-Type: text/html; charset=utf-8');
+  echo "<!DOCTYPE html>\n<html><head><title>Not available</title></head><body>\n"
+      ."<h1>Not available</h1>\n"
+      ."<p>This page isn't available on the public race site.  <a href=\"index.php\">Home</a></p>\n"
+      ."</body></html>\n";
+  exit(0);
+}
+
 // Permissions every request gets in mirror mode, regardless of role.
 function mirror_force_permissions() {
   $_SESSION['role'] = '';
