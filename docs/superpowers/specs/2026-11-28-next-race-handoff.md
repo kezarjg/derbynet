@@ -156,12 +156,16 @@ The mirror is a public read-only copy of DerbyNet at
 - **Before race day:** the venue's DerbyNet was switched to the `2026/Pack166`
   event at 16:11 on 2026-11-29, through setup (not by Claude). Switch it back to
   `2027/Pack166` in `setup.php`. The mirror shows whichever event the venue runs.
-  With the fixes, the agent notices the switch on its next round (the
-  database path or its RaceInfo `mirror-venue-id` changed): it logs
-  `VENUE DATABASE CHANGED`, clears the mirror's votes (they belong to
-  `2026/Pack166`, which already has every vote pulled until then), and sends
-  `2027/Pack166` in full, tables and photos. No manual step; the 2026 votes
-  are never merged into 2027.
+  The agent only detects an event switch if it has already seen the previous
+  event (check_venue_database records the identity the first time it runs).
+  The new agent has not run since the venue went to `2026/Pack166`, so if it
+  first runs after the venue is switched back to `2027/Pack166` (likely), it
+  won't see a switch and the mirror's old 2026 votes stay. Run
+  `sudo derby-mirror --clear-votes` once before opening voting on race day (or
+  run the agent once before switching back, so it sees both events). After
+  that, a later switch is noticed on the next round: it logs
+  `VENUE DATABASE CHANGED`, clears the mirror's votes, and sends the new event
+  in full, tables and photos.
 - **Open items from the live test:** fixed in the final review wave (photo
   budget per round; backup busy timeout with a retry; backups staged on the
   backup disk after a free-space check; restore stops the agent and php-fpm).
