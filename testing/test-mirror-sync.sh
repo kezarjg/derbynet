@@ -33,6 +33,31 @@ website_dir = $HERE/../website
 CONF
 
 agent() { php "$AGENT" --config "$AGENT_DIR/derby-mirror.conf" "$@"; }
+# agent_with "key = value" ... -- args: run with extra config lines
+agent_with() {
+    cp "$AGENT_DIR/derby-mirror.conf" "$AGENT_DIR/extra.conf"
+    while [ "$1" != "--" ]; do echo "$1" >> "$AGENT_DIR/extra.conf"; shift; done
+    shift
+    php "$AGENT" --config "$AGENT_DIR/extra.conf" "$@"
+}
+mirror_status_of() { curl -s -o /dev/null -w '%{http_code}' "$MIRROR_URL/$1"; }
+mirror_redirect_of() { curl -s -o /dev/null -w '%{redirect_url}' "$MIRROR_URL/$1"; }
+restart_mirror_server() {
+    pgrep -f "^php .*-S 127.0.0.1:8772 " | xargs -r kill || true
+    sleep 0.5
+    (cd "$HERE/../website" && DERBYNET_CONFIG_DIR="$T/mirror" \
+        nohup php -d auto_prepend_file="$HERE/mirror-env.php" -S 127.0.0.1:8772 -t "$HERE/../website" >>"$T/mirror.log" 2>&1 &)
+    for i in $(seq 50); do curl -s -o /dev/null "$MIRROR_URL/" && break; sleep 0.1; done
+}
+# A misbehaving mirror (testing/mirror-fake.php) on port 8773
+FAKE_LOG=$AGENT_DIR/fake.log
+start_fake() {
+    (cd "$HERE" && MIRROR_FAKE_LOG="$FAKE_LOG" nohup php -S 127.0.0.1:8773 "$HERE/mirror-fake.php" \
+        >"$T/fake.log" 2>&1 &)
+    for i in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:8773/" && break; sleep 0.1; done
+}
+stop_fake() { pgrep -f "^php -S 127.0.0.1:8773 " | xargs -r kill 2>/dev/null || true; }
+trap stop_fake EXIT
 tables_sent() { agent --status | jq -r '.tables_sent | length'; }
 sent_names() { agent --status | jq -r '.tables_sent | join(",")'; }
 racer_count() {  # $1 = base url
@@ -48,6 +73,37 @@ racer_count() {  # $1 = base url
 
 rm -f $COOKIES_CURL
 user_login_coordinator
+
+# --- Config: plain http only to this machine ---
+for url in http://example.org http://10.1.2.3:8772 ftp://127.0.0.1; do
+    if agent_with "mirror_url = $url" -- --once 2>"$AGENT_DIR/err.txt"; then
+        test_fails "mirror_url $url should be refused"
+    fi
+    grep -q 'https' "$AGENT_DIR/err.txt" || test_fails "no https hint for $url: `cat $AGENT_DIR/err.txt`"
+done
+
+# --- A redirect is not followed, so the token never goes elsewhere ---
+start_fake
+rm -f "$FAKE_LOG"
+if agent_with "mirror_url = http://127.0.0.1:8773/redirect" -- --once 2>/dev/null; then
+    test_fails "--once against a redirecting mirror should fail"
+fi
+[ ! -e "$FAKE_LOG" ] || test_fails "the agent followed a redirect: `cat $FAKE_LOG`"
+
+# --- --status: says so while the first round is still running ---
+rm -rf "$AGENT_DIR/state"; mkdir -p "$AGENT_DIR/state"
+agent --status 2>/dev/null && test_fails "--status should fail before the agent ever ran"
+cp "$AGENT_DIR/derby-mirror.conf" "$AGENT_DIR/slow.conf"
+echo "mirror_url = http://127.0.0.1:8773/slow" >> "$AGENT_DIR/slow.conf"
+php "$AGENT" --config "$AGENT_DIR/slow.conf" &   # the service's loop
+LOOP_PID=$!
+sleep 1.5
+STATUS=`agent --status` || { kill $LOOP_PID; test_fails "--status while the first round runs failed"; }
+kill $LOOP_PID; wait $LOOP_PID 2>/dev/null || true
+echo "$STATUS" | jq -e '.state == "running" and (.last_attempt | length > 0) and (.started | length > 0)' >/dev/null \
+    || test_fails "--status during the first round: $STATUS"
+stop_fake
+rm -rf "$AGENT_DIR/state"; mkdir -p "$AGENT_DIR/state"
 
 # --- Venue data: a roster and one award with a recipient ---
 `dirname $0`/reset-database.sh $VENUE_URL
@@ -66,7 +122,20 @@ agent --once || test_fails "first --once failed"
 [ "`mirror_db 'SELECT racerid FROM Awards'`" = 0 ] || test_fails "unreleased Awards.racerid should be 0"
 [ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'photos-on-now-racing'"`" != "" ] \
     || test_fails "RaceInfo not pushed"
-agent --status | jq -e '.ok == true' >/dev/null || test_fails "status not ok"
+agent --status | jq -e '.ok == true and .state == "ok"' >/dev/null || test_fails "status not ok"
+
+# --- Directory, timer and replay keys never reach the mirror ---
+venue_db "DELETE FROM RaceInfo WHERE itemkey IN ('timer-log', 'replay-host-and-port', 'video-directory', 'logs-directory');
+          INSERT INTO RaceInfo(itemkey, itemvalue) VALUES ('timer-log', '/venue-sentinel/timer.log'),
+            ('replay-host-and-port', 'venue-sentinel:1'), ('video-directory', '/venue-sentinel/videos'),
+            ('logs-directory', '/venue-sentinel/logs')"
+agent --once --force-all || test_fails "sentinel --once failed"
+[ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemvalue LIKE '%venue-sentinel%'"`" = 0 ] \
+    || test_fails "a directory, timer or replay key reached the mirror"
+for key in timer-log replay-host-and-port video-directory logs-directory; do
+    [ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemkey = '$key'"`" = 0 ] \
+        || test_fails "$key reached the mirror"
+done
 
 # --- Nothing changed: nothing sent ---
 agent --once || test_fails "second --once failed"
@@ -110,6 +179,17 @@ sent_names | grep -q Awards || test_fails "release did not resend Awards: `sent_
 agent --once --force-all || test_fails "force-all failed"
 [ "`tables_sent`" = 11 ] || test_fails "force-all should send all 11 tables, sent `tables_sent`"
 
+# --- The release key deleted at the venue: hidden again on the mirror ---
+[ "`mirror_status_of standings.php`" = 200 ] || test_fails "setup: standings should show while released"
+venue_db "DELETE FROM RaceInfo WHERE itemkey = 'mirror-release-results'"
+agent --once || test_fails "--once after deleting the release key failed"
+mirror_redirect_of standings.php | grep -q login.php \
+    || test_fails "standings still public after the venue's release key was deleted"
+[ "`mirror_db 'SELECT COUNT(*) FROM Awards WHERE racerid <> 0'`" = 0 ] \
+    || test_fails "winners still on the mirror after the venue's release key was deleted"
+[ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemkey = 'mirror-release-results'"`" = 0 ] \
+    || test_fails "deleted release key lingers on the mirror"
+
 # Unrelease again so later tests start clean
 curl_postj action.php "action=settings.write&mirror-release-results-checkbox=1" | check_jsuccess
 agent --once || test_fails "unrelease --once failed"
@@ -149,15 +229,17 @@ agent --once || test_fails "changed photo --once failed"
 cmp "$VP/racers/0-cropped/x.jpg" "$T/mirror/racers/0-cropped/x.jpg" || test_fails "changed photo not updated"
 
 # A failure at the photo step (the mirror's cars directory isn't writable): the
-# round fails, the file isn't recorded; once fixed it is uploaded and recorded.
+# round still succeeds (photos never hold up tables and votes), the photo error
+# is reported on its own, the file isn't recorded; once fixed it is uploaded.
 cp "$VP/cars/c.jpg" "$VP/cars/d.jpg"
 chmod 555 "$T/mirror/cars"
-if agent --once; then
+if ! agent --once 2>/dev/null; then
     chmod 755 "$T/mirror/cars"
-    test_fails "--once should fail when the mirror can't write the photo"
+    test_fails "a photo the mirror can't write must not fail the round"
 fi
 chmod 755 "$T/mirror/cars"
-agent --status | jq -e '.ok == false' >/dev/null || test_fails "status should report the photo failure"
+agent --status | jq -e '.ok == true and (.photo_error | test("d.jpg"))' >/dev/null \
+    || test_fails "status should report the photo failure separately: `agent --status`"
 jq -e 'has("cars:d.jpg") | not' "$AGENT_DIR/state/photos.json" >/dev/null \
     || test_fails "a photo that failed to upload was recorded"
 [ ! -e "$T/mirror/cars/d.jpg" ] || test_fails "d.jpg reached a read-only directory"
@@ -167,16 +249,14 @@ jq -e 'has("cars:d.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || test_fail
 [ -f "$T/mirror/cars/d.jpg" ] || test_fails "d.jpg not on the mirror"
 
 # One poison file (unreadable here, so it sorts and fails before the good one) doesn't block the
-# others, but the round still fails; non-image files are never tried.
+# others, and doesn't fail the round; non-image files are never tried.
 cp "$VP/cars/c.jpg" "$VP/racers/zz-good.jpg"
 cp "$VP/cars/c.jpg" "$VP/racers/bad-unreadable.jpg"
 chmod 000 "$VP/racers/bad-unreadable.jpg"
 echo "<?php" > "$VP/racers/shell.php"
 mkdir -p "$VP/racers/.thumbnails"
 cp "$VP/cars/c.jpg" "$VP/racers/.thumbnails/x.jpg"
-if agent --once 2>"$AGENT_DIR/err.txt"; then
-    test_fails "--once should fail while a photo is refused"
-fi
+agent --once 2>"$AGENT_DIR/err.txt" || test_fails "a poison photo must not fail the round"
 grep -q 'bad-unreadable.jpg' "$AGENT_DIR/err.txt" || test_fails "poison file not logged"
 grep -q "$MIRROR_TOKEN" "$AGENT_DIR/err.txt" && test_fails "token in the log"
 grep -q 'shell.php' "$AGENT_DIR/err.txt" && test_fails "non-image file was tried"
@@ -186,6 +266,72 @@ jq -e 'has("racers:zz-good.jpg")' "$AGENT_DIR/state/photos.json" >/dev/null || t
 [ ! -e "$T/mirror/racers/shell.php" ] || test_fails "shell.php uploaded"
 rm -f "$VP/racers/bad-unreadable.jpg"
 agent --once || test_fails "--once after removing the poison file failed"
+agent --status | jq -e '.photo_error == ""' >/dev/null || test_fails "photo_error not cleared"
+
+# A per-round photo budget: with budget 0 one photo goes per round, and a table
+# change still syncs in every round.
+for i in 1 2 3; do cp "$VP/cars/c.jpg" "$VP/racers/budget-$i.jpg"; done
+for i in 1 2 3; do
+    curl_postj action.php "action=racer.edit&racer=3&firstname=Budget$i" | check_jsuccess
+    agent_with "photo_budget_seconds = 0" -- --once || test_fails "budget round $i failed"
+    [ "`mirror_db 'SELECT firstname FROM RegistrationInfo WHERE racerid = 3'`" = "Budget$i" ] \
+        || test_fails "budget round $i: table change not synced"
+    [ "`agent --status | jq .photos_sent`" = 1 ] || test_fails "budget round $i sent `agent --status | jq .photos_sent` photos"
+done
+agent --status | jq -e '.photos_pending == 0' >/dev/null || test_fails "photos still pending after 3 rounds"
+for i in 1 2 3; do [ -f "$T/mirror/racers/budget-$i.jpg" ] || test_fails "budget-$i.jpg not sent"; done
+
+# A photo that always fails is given up after the retry cap (persisted), without
+# ever failing a round; changing the file tries again.
+cp "$VP/cars/c.jpg" "$VP/cars/e.jpg"
+chmod 555 "$T/mirror/cars"
+for i in 1 2 3; do
+    agent_with "photo_retry_cap = 3" -- --once 2>"$AGENT_DIR/err.txt" \
+        || { chmod 755 "$T/mirror/cars"; test_fails "failing photo failed round $i"; }
+    grep -q 'e.jpg' "$AGENT_DIR/err.txt" || { chmod 755 "$T/mirror/cars"; test_fails "round $i did not try e.jpg"; }
+done
+agent_with "photo_retry_cap = 3" -- --once 2>"$AGENT_DIR/err.txt" || { chmod 755 "$T/mirror/cars"; test_fails "round 4 failed"; }
+chmod 755 "$T/mirror/cars"
+grep -q 'e.jpg' "$AGENT_DIR/err.txt" && test_fails "a given-up photo was tried again"
+agent --status | jq -e '.ok == true and (.photos_given_up | index("cars:e.jpg") != null)' >/dev/null \
+    || test_fails "status should list the given-up photo: `agent --status`"
+jq -e '."cars:e.jpg".given_up == true' "$AGENT_DIR/state/photo-failures.json" >/dev/null \
+    || test_fails "given-up state not persisted"
+agent --once || test_fails "--once after giving up failed"
+[ ! -e "$T/mirror/cars/e.jpg" ] || test_fails "given-up photo was sent"
+sleep 1; touch "$VP/cars/e.jpg"
+agent --once || test_fails "--once after changing the given-up photo failed"
+[ -f "$T/mirror/cars/e.jpg" ] || test_fails "changed photo not retried"
+
+# A photo bigger than the mirror accepts is given up at once, never sent
+php -r '$im = imagecreatetruecolor(400, 400); for ($i = 0; $i < 4000; ++$i) imagesetpixel($im, rand(0,399), rand(0,399), rand());
+        imagejpeg($im, $argv[1], 100);' "$VP/cars/huge.jpg"
+agent_with "photo_max_bytes = 2000" -- --once 2>"$AGENT_DIR/err.txt" || test_fails "an oversized photo failed the round"
+[ ! -e "$T/mirror/cars/huge.jpg" ] || test_fails "an oversized photo was sent"
+agent --status | jq -e '.photos_given_up | index("cars:huge.jpg") != null' >/dev/null \
+    || test_fails "oversized photo not given up: `agent --status`"
+rm -f "$VP/cars/huge.jpg"
+
+# The web server's 413 (body too large) is a refusal of that file, not a
+# transport error: the round succeeds and the other photos still go.
+start_fake
+cp "$VP/cars/c.jpg" "$VP/cars/f.jpg"
+curl_postj action.php "action=racer.edit&racer=3&firstname=Through413" | check_jsuccess
+agent_with "mirror_url = http://127.0.0.1:8773/413" -- --once 2>"$AGENT_DIR/err.txt" \
+    || test_fails "a 413 for a photo failed the round: `cat $AGENT_DIR/err.txt`"
+stop_fake
+[ "`mirror_db 'SELECT firstname FROM RegistrationInfo WHERE racerid = 3'`" = Through413 ] \
+    || test_fails "tables did not sync through the 413 proxy"
+grep -q 'f.jpg' "$AGENT_DIR/err.txt" || test_fails "the 413 for f.jpg was not logged"
+jq -e '."cars:f.jpg".count == 1' "$AGENT_DIR/state/photo-failures.json" >/dev/null \
+    || test_fails "the 413 was not counted against f.jpg"
+agent --once || test_fails "--once after the 413 failed"
+[ -f "$T/mirror/cars/f.jpg" ] || test_fails "f.jpg not sent once the mirror accepted it"
+
+# --force-all also forgets which photos were sent
+rm -f "$T/mirror/cars/c.jpg"
+agent --once --force-all || test_fails "--force-all photo round failed"
+[ -f "$T/mirror/cars/c.jpg" ] || test_fails "--force-all did not resend photos"
 
 # The photo endpoint refuses paths that escape the photo directory (and needs the token)
 photo_post() {  # $1 = kind, $2 = relpath
@@ -249,18 +395,48 @@ agent --once || test_fails "re-vote --once failed"
     || test_fails "venue votes after re-vote: `venue_db 'SELECT group_concat(racerid) FROM Votes'`"
 [ "`venue_db 'SELECT COUNT(*) FROM Voters'`" = 1 ] || test_fails "re-vote duplicated the voter"
 
-# The mirror database is lost and re-created empty: the venue keeps its votes
-# and everything is re-pushed
-pgrep -f "^php .*-S 127.0.0.1:8772 " | xargs -r kill
-sleep 0.5
-rm -f "$MIRROR_DB"
-(cd "$HERE/../website" && DERBYNET_CONFIG_DIR="$T/mirror" \
-    nohup php -d auto_prepend_file="$HERE/mirror-env.php" -S 127.0.0.1:8772 -t "$HERE/../website" >"$T/mirror.log" 2>&1 &)
-for i in $(seq 50); do curl -s -o /dev/null "$MIRROR_URL/" && break; sleep 0.1; done
-agent --once --force-all || test_fails "force-all after mirror loss failed"
-[ "`mirror_db 'SELECT COUNT(*) FROM RegistrationInfo'`" -gt 0 ] || test_fails "mirror not repopulated"
+# The voter withdraws their vote: the venue drops it too
+mirror_vote 1 '[]' | check_jsuccess
+agent --once || test_fails "withdraw --once failed"
+[ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "a withdrawn vote still counts at the venue"
+mirror_vote 1 '[5]' | check_jsuccess
+agent --once || test_fails "vote again --once failed"
+[ "`venue_db 'SELECT group_concat(racerid) FROM Votes'`" = 5 ] || test_fails "vote after withdrawing not imported"
+
+# Voters with no votes (anyone who opened the page) aren't copied to the venue
+mirror_db "INSERT INTO Voters(ballotid, identifier, when_cast, ip_addr) VALUES (1, 'lurker-1', '', ''), (1, 'lurker-2', '', '')"
+agent --once || test_fails "lurker --once failed"
+[ "`venue_db "SELECT COUNT(*) FROM Voters WHERE identifier LIKE 'lurker-%'"`" = 0 ] \
+    || test_fails "voters without votes were imported"
+
+# The mirror's volume is lost and its database re-created empty: with no one
+# stepping in, the next plain round notices the new mirror instance and re-sends
+# every table and photo; the venue keeps its votes.
+restart_mirror_server_empty() {
+    pgrep -f "^php .*-S 127.0.0.1:8772 " | xargs -r kill || true
+    sleep 0.5
+    rm -rf "$MIRROR_DB" "$T/mirror/racers" "$T/mirror/cars"
+    restart_mirror_server
+}
+restart_mirror_server_empty
+agent --once || test_fails "first round against the empty mirror failed"
+agent --once || test_fails "second round against the empty mirror failed"
+[ "`mirror_db 'SELECT COUNT(*) FROM RegistrationInfo'`" = "$VENUE_RACERS" ] || test_fails "mirror not repopulated"
+[ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'balloting'"`" = open ] \
+    || test_fails "RaceInfo not re-sent to the empty mirror"
+[ -f "$T/mirror/racers/0-cropped/x.jpg" ] && [ -f "$T/mirror/cars/c.jpg" ] \
+    || test_fails "photos not re-sent to the empty mirror"
+[ "`mirror_photo_ctype head/racer/1/cropped`" = "200 image/jpeg" ] \
+    || test_fails "mirror racer photo after recovery: `mirror_photo_ctype head/racer/1/cropped`"
 [ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue lost votes when the mirror was reset"
 [ "`venue_db 'SELECT racerid FROM Votes'`" = 5 ] || test_fails "venue vote changed when the mirror was reset"
+# The same parent's session shows up on the new mirror without that vote: the
+# venue keeps it (the new mirror never had it, so its absence means nothing)
+VOTER_ID=`venue_db 'SELECT identifier FROM Voters LIMIT 1'`
+mirror_db "INSERT INTO Voters(ballotid, identifier, when_cast, ip_addr) VALUES (1, '$VOTER_ID', '', '')"
+agent --once || test_fails "returning voter --once failed"
+[ "`venue_db 'SELECT group_concat(racerid) FROM Votes'`" = 5 ] \
+    || test_fails "a returning voter's venue vote was deleted after the mirror was lost"
 
 # Venue votes for an award that isn't on the ballot aren't counted
 JUDGE_COOKIES=$AGENT_DIR/judge.cookies
@@ -307,6 +483,11 @@ for cmd in "--once" "--clear-votes"; do
 done
 mirror_vote 1 '[7]' | check_jsuccess
 agent --once || test_fails "vote --once after lock test failed"
+# A lock file this user can't write (e.g., made by sudo derby-mirror
+# --clear-votes as root) still works
+chmod 0444 "$LOCK"
+agent --once || test_fails "--once with a read-only lock file failed"
+chmod 0644 "$LOCK"
 
 # --clear-votes with the mirror unreachable leaves the venue alone
 mirror_vote 1 '[7]' | check_jsuccess
@@ -317,5 +498,42 @@ if php "$AGENT" --config "$AGENT_DIR/bad.conf" --clear-votes; then
 fi
 [ "`venue_db 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "venue votes cleared although the mirror refused"
 agent --clear-votes || test_fails "second --clear-votes failed"
+
+# --- The venue switches to another event's database ---
+# A vote that reached the old event's database, and one cast since (not pulled)
+mirror_vote 1 '[7]' | check_jsuccess
+agent --once || test_fails "--once before the event switch failed"
+OLD_DB=$T/venue/derbynet.sqlite3
+[ "`sqlite3 "$OLD_DB" 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "setup: old event should have the vote"
+VOTER2_JAR=$AGENT_DIR/voter2.cookies
+curl -s -b "$VOTER2_JAR" -c "$VOTER2_JAR" --data-urlencode "action=vote.cast" --data-urlencode "awardid=1" \
+     --data-urlencode "votes=[4]" "$MIRROR_URL/action.php" | check_jsuccess
+NEW_DB=$T/venue/event2.sqlite3
+user_login_coordinator
+curl_postj action.php "action=setup.nodata&connection_string=sqlite:$NEW_DB&dbuser=&dbpass=" | check_jsuccess
+`dirname $0`/reset-database.sh $VENUE_URL
+user_login_coordinator
+sqlite3 -cmd '.timeout 5000' "$NEW_DB" "
+    INSERT INTO RegistrationInfo(racerid, carnumber, lastname, firstname, classid, rankid, partitionid)
+      VALUES (1, 901, 'Event', 'New', 1, 1, 1);
+    INSERT INTO Awards(awardid, awardname, awardtypeid, classid, rankid, racerid, sort)
+      VALUES (1, 'New Award', 1, 0, 0, 0, 1);
+    INSERT INTO BallotAwards(ballotid, awardid, depth) VALUES (1, 1, 1);
+    DELETE FROM RaceInfo WHERE itemkey = 'balloting';
+    INSERT INTO RaceInfo(itemkey, itemvalue) VALUES ('balloting', 'open');"
+agent --once 2>"$AGENT_DIR/err.txt" || test_fails "--once after the event switch failed: `cat $AGENT_DIR/err.txt`"
+grep -qi 'venue database changed' "$AGENT_DIR/err.txt" || test_fails "the event switch was not logged"
+[ "`sqlite3 "$NEW_DB" 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "old event's votes imported into the new event"
+[ "`sqlite3 "$NEW_DB" 'SELECT COUNT(*) FROM Voters'`" = 0 ] || test_fails "old event's voters imported into the new event"
+[ "`mirror_db 'SELECT COUNT(*) FROM Votes'`" = 0 ] || test_fails "mirror kept the old event's votes"
+[ "`mirror_db 'SELECT group_concat(lastname) FROM RegistrationInfo'`" = Event ] \
+    || test_fails "mirror doesn't show the new event: `mirror_db 'SELECT group_concat(lastname) FROM RegistrationInfo'`"
+[ "`sqlite3 "$OLD_DB" 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "old event's database lost its vote"
+# Votes cast now belong to the new event
+mirror_vote 1 '[1]' | check_jsuccess
+agent --once || test_fails "--once after a vote in the new event failed"
+[ "`sqlite3 "$NEW_DB" 'SELECT COUNT(*) FROM Votes'`" = 1 ] || test_fails "new event's vote not imported"
+agent --once 2>"$AGENT_DIR/err.txt" || test_fails "idle --once in the new event failed"
+grep -qi 'venue database changed' "$AGENT_DIR/err.txt" && test_fails "the agent reset again without a switch"
 
 echo "test-mirror-sync: OK"

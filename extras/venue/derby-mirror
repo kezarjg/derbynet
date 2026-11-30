@@ -4,31 +4,50 @@
 //
 //   derby-mirror                 loop forever (the systemd service)
 //   derby-mirror --once          one round; exit 0 on success
-//   derby-mirror --status        print the result of the last round
+//   derby-mirror --status        print the agent's state: when it started, the
+//                                last attempt and the result of the last round
 //   derby-mirror --force-all     with --once or the loop: forget what the
-//                                mirror has acknowledged and resend everything
+//                                mirror has acknowledged (tables and photos)
+//                                and resend everything
 //   derby-mirror --clear-votes   delete all votes on the mirror, then at the
 //                                venue (nothing at the venue if the mirror
 //                                refuses), and exit
 //   derby-mirror --config FILE   default /etc/derby-mirror.conf
 //
-// Each round is: push changed tables, pull votes, send new and changed photos.  The
-// venue stays the authority: the only things the agent writes there are the
-// votes parents cast on the mirror and RaceInfo mirror-public-url (from the
-// config's public_url, so the venue's vote page can point parents at the
-// mirror).
+// Each round is: check which venue database is in use, pull votes, push changed
+// tables, then send new and changed photos for at most a few seconds (the rest
+// go in later rounds; photo trouble never fails a round).  The venue stays the
+// authority: the only things the agent writes there are the votes parents cast
+// on the mirror, RaceInfo mirror-public-url (from the config's public_url, so
+// the venue's vote page can point parents at the mirror) and RaceInfo
+// mirror-venue-id (a random id that tells one event's database from another).
 //
-// Config (INI): mirror_url, token, public_url, venue_config_dir (default
+// Nobody has to step in when either side changes underneath it:
+// - The mirror lost its data (its random instance id, from mirror.votes and
+//   mirror.put, changed): every table and photo is sent again.
+// - The venue switched to another event's database (path or mirror-venue-id
+//   changed): the mirror's votes are cleared (they belong to the old event,
+//   which already has the ones pulled so far), then everything is sent again.
+//
+// Config (INI): mirror_url (https://, or http:// to 127.0.0.1 or localhost
+// only), token, public_url, venue_config_dir (default
 // /var/www/html/derbynet/local), state_dir (default /var/lib/derby-mirror),
 // website_dir (default /var/www/html/derbynet; where inc/mirror-constants.inc
-// lives, the one list of mirrored tables and RaceInfo keys).
+// lives, the one list of mirrored tables and RaceInfo keys).  Tuning, rarely
+// needed: photo_budget_seconds (3), photo_retry_cap (5), photo_max_bytes
+// (15 MiB; the mirror's web server takes 16 MB per request).
 
 const DEFAULT_CONFIG = '/etc/derby-mirror.conf';
 const SYNC_INTERVAL = 2;      // seconds between rounds
 const MAX_BACKOFF = 30;       // seconds; failures back off 2, 4, 8, ... up to this
 const HTTP_TIMEOUT = 60;      // seconds
+const PHOTO_HTTP_TIMEOUT = 20; // seconds per photo upload (it holds the round lock)
+const PHOTO_BUDGET_SECONDS = 3; // per round; the rest wait for the next round
+const PHOTO_RETRY_CAP = 5;    // failed uploads of one file before giving up on it
+const PHOTO_MAX_BYTES = 15728640; // bigger files are given up without sending
 const RELEASE_KEY = 'mirror-release-results';
 const PUBLIC_URL_KEY = 'mirror-public-url';
+const VENUE_ID_KEY = 'mirror-venue-id';
 const BALLOTID = 1;           // the only ballot DerbyNet supports (inc/voterid.inc)
 const CLEAR_LOCK_TIMEOUT = 60; // seconds --clear-votes waits for a running round
 const PHOTO_EXTENSIONS = array('jpg', 'jpeg', 'png', 'gif', 'webp');
@@ -46,6 +65,9 @@ function load_config($file) {
     'state_dir' => '/var/lib/derby-mirror',
     'website_dir' => '/var/www/html/derbynet',
     'public_url' => '',
+    'photo_budget_seconds' => PHOTO_BUDGET_SECONDS,
+    'photo_retry_cap' => PHOTO_RETRY_CAP,
+    'photo_max_bytes' => PHOTO_MAX_BYTES,
   );
   foreach (array('mirror_url', 'token') as $required) {
     if (empty($config[$required])) {
@@ -53,7 +75,25 @@ function load_config($file) {
     }
   }
   $config['mirror_url'] = rtrim($config['mirror_url'], '/');
+  if (!mirror_url_ok($config['mirror_url'])) {
+    throw new RuntimeException("mirror_url must start with https:// (plain http:// only to"
+                               ." 127.0.0.1 or localhost), so the token isn't sent in the clear");
+  }
+  $config['photo_budget_seconds'] = (float) $config['photo_budget_seconds'];
+  $config['photo_retry_cap'] = max(1, (int) $config['photo_retry_cap']);
+  $config['photo_max_bytes'] = (int) $config['photo_max_bytes'];
   return $config;
+}
+
+function mirror_url_ok($url) {
+  $parts = parse_url($url);
+  if ($parts === false || !isset($parts['scheme']) || !isset($parts['host'])) {
+    return false;
+  }
+  $scheme = strtolower($parts['scheme']);
+  $host = strtolower($parts['host']);
+  return $scheme == 'https' ||
+         ($scheme == 'http' && in_array($host, array('127.0.0.1', 'localhost', '[::1]'), true));
 }
 
 function load_allowlists($config) {
@@ -107,13 +147,34 @@ function write_signatures($config, $signatures) {
   write_json_file(state_path($config, 'signatures.json'), $signatures);
 }
 
-function write_status($config, $ok, $tables_sent, $photos_sent, $error) {
-  write_json_file(state_path($config, 'status.json'),
-                  array('ok' => $ok,
-                        'time' => date('c'),
-                        'tables_sent' => $tables_sent,
-                        'photos_sent' => $photos_sent,
-                        'error' => $error));
+// Forget what the mirror has (tables, photos and photo failures), so the next
+// push sends everything.
+function reset_sent_state($config) {
+  write_signatures($config, array());
+  write_json_file(state_path($config, 'photos.json'), new stdClass());
+  write_json_file(state_path($config, 'photo-failures.json'), new stdClass());
+}
+
+// state_dir/mirror.json: the mirror instance last acknowledged ("instance") and
+// the venue database in use ("venue").
+function read_agent_state($config) {
+  return read_json_file(state_path($config, 'mirror.json'));
+}
+
+function write_agent_state($config, $state) {
+  write_json_file(state_path($config, 'mirror.json'), $state);
+}
+
+// Merge $fields into state_dir/status.json:
+//   state         "running" (a round is under way), "ok" or "failing"
+//   started       when this process started
+//   last_attempt  when the latest round started
+//   time          when the latest round ended; ok, error and tables_sent are
+//                 about tables and votes only
+//   photos_sent, photos_pending, photos_given_up, photo_error: the photo step
+function update_status($config, $fields) {
+  $path = state_path($config, 'status.json');
+  write_json_file($path, $fields + read_json_file($path));
 }
 
 // JSON-encode or fail loudly; never return an empty or false value.  Invalid
@@ -182,15 +243,50 @@ function table_signature(PDO $db, $table, $released = true) {
   return count($rows).':'.$max.':'.md5(json_or_throw($rows));
 }
 
+// Every allowlisted key, null where the venue doesn't have it (so the mirror
+// deletes it: a key removed at the venue doesn't linger there).
 function raceinfo_to_send(PDO $db) {
   $values = array();
   foreach (MIRROR_RACEINFO_KEYS as $key) {
-    $value = read_raceinfo_value($db, $key);
-    if ($value !== null) {
-      $values[$key] = $value;
-    }
+    $values[$key] = read_raceinfo_value($db, $key);
   }
   return $values;
+}
+
+// Which database the venue is using: where it is, plus its RaceInfo
+// mirror-venue-id (made here if missing), so a new event's database is noticed
+// even at the same path, while a restored backup of the same event is not.
+function venue_identity(PDO $db) {
+  $driver = $db->getAttribute(PDO::ATTR_DRIVER_NAME);
+  if ($driver == 'sqlite') {
+    $where = '';
+    foreach ($db->query('PRAGMA database_list', PDO::FETCH_ASSOC) as $row) {
+      if ($row['name'] == 'main') {
+        $real = realpath($row['file']);
+        $where = $real === false ? $row['file'] : $real;
+      }
+    }
+    $where = "sqlite:$where";
+  } else if ($driver == 'mysql') {
+    $where = 'mysql:'.$db->getAttribute(PDO::ATTR_CONNECTION_STATUS).'/'
+           .$db->query('SELECT DATABASE()')->fetchColumn();
+  } else {
+    $where = $driver;
+  }
+  $id = read_raceinfo_value($db, VENUE_ID_KEY);
+  if ($id === null || $id === '') {
+    $id = bin2hex(random_bytes(16));
+    begin_write($db);
+    try {
+      $stmt = $db->prepare('INSERT INTO RaceInfo(itemkey, itemvalue) VALUES(:key, :value)');
+      $stmt->execute(array(':key' => VENUE_ID_KEY, ':value' => $id));
+      commit_write($db);
+    } catch (Throwable $e) {
+      rollback_write($db);
+      throw $e;
+    }
+  }
+  return "$where#$id";
 }
 
 function photo_dirs(PDO $db) {
@@ -216,22 +312,59 @@ function build_payload(PDO $db, array $changed, $released = null) {
 
 // ------------------------------------------------------------------ http ---
 
-// GET a query from the mirror (with the token); returns the decoded JSON.
-function mirror_get($config, $query) {
-  $context = stream_context_create(array('http' => array(
-    'method' => 'GET',
-    'header' => "X-Derby-Mirror-Token: {$config['token']}\r\n",
-    'timeout' => HTTP_TIMEOUT,
-    'ignore_errors' => true)));
-  $text = @file_get_contents($config['mirror_url'].'/action.php?query='.urlencode($query),
-                             false, $context);
-  if ($text === false) {
-    throw new RuntimeException("Can't reach {$config['mirror_url']}");
+// No usable answer from the mirror (unreachable, timed out, redirected, not
+// JSON), as opposed to the mirror answering that it refuses something.
+class MirrorTransportError extends RuntimeException {}
+
+// The mirror refused one photo (it answered failure, or its web server said
+// 413: too large).  Counts against that file only.
+class PhotoRefusedError extends RuntimeException {}
+
+// One request to the mirror's action.php, with the token.  Redirects are never
+// followed (the token must not go anywhere else).  Returns array(HTTP status,
+// body); throws MirrorTransportError if there's no answer at all.
+function mirror_http($config, $method, $query_string, $headers, $body, $timeout) {
+  $options = array(
+    'method' => $method,
+    'header' => $headers."X-Derby-Mirror-Token: {$config['token']}\r\n",
+    'timeout' => $timeout,
+    'follow_location' => 0,
+    'max_redirects' => 0,
+    'ignore_errors' => true);
+  if ($body !== null) {
+    $options['content'] = $body;
   }
+  $context = stream_context_create(array('http' => $options));
+  $url = $config['mirror_url'].'/action.php'.($query_string === '' ? '' : '?'.$query_string);
+  $http_response_header = array();
+  $text = @file_get_contents($url, false, $context);
+  if ($text === false) {
+    throw new MirrorTransportError("Can't reach {$config['mirror_url']}");
+  }
+  $status = 0;
+  if (isset($http_response_header[0])
+      && preg_match('{^HTTP/\S+\s+(\d+)}', $http_response_header[0], $m)) {
+    $status = (int) $m[1];
+  }
+  return array($status, $text);
+}
+
+// The decoded JSON of a response, or a MirrorTransportError naming $what.
+function mirror_json($what, $status, $text) {
   $response = json_decode($text, true);
   if (!is_array($response)) {
-    throw new RuntimeException("$query: mirror sent a response that isn't JSON");
+    $why = $status >= 300 && $status < 400 ? "redirected (HTTP $status), not following"
+                                           : "sent a response that isn't JSON (HTTP $status)";
+    throw new MirrorTransportError("$what: mirror $why");
   }
+  return $response;
+}
+
+// GET a query from the mirror (with the token); returns the decoded JSON.
+function mirror_get($config, $query) {
+  list($status, $text) = mirror_http($config, 'GET', 'query='.urlencode($query), '', null,
+                                     HTTP_TIMEOUT);
+  $response = mirror_json($query, $status, $text);
   if (isset($response['outcome']) && (!isset($response['outcome']['summary'])
                                       || $response['outcome']['summary'] != 'success')) {
     $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
@@ -243,21 +376,10 @@ function mirror_get($config, $query) {
 // POST an action to the mirror; returns the decoded JSON response.
 function mirror_post($config, $action, $fields) {
   $body = http_build_query(array('action' => $action) + $fields);
-  $context = stream_context_create(array('http' => array(
-    'method' => 'POST',
-    'header' => "Content-Type: application/x-www-form-urlencoded\r\n"
-               ."X-Derby-Mirror-Token: {$config['token']}\r\n",
-    'content' => $body,
-    'timeout' => HTTP_TIMEOUT,
-    'ignore_errors' => true)));
-  $text = @file_get_contents($config['mirror_url'].'/action.php', false, $context);
-  if ($text === false) {
-    throw new RuntimeException("Can't reach {$config['mirror_url']}");
-  }
-  $response = json_decode($text, true);
-  if (!is_array($response)) {
-    throw new RuntimeException("$action: mirror sent a response that isn't JSON");
-  }
+  list($status, $text) = mirror_http($config, 'POST', '',
+                                     "Content-Type: application/x-www-form-urlencoded\r\n",
+                                     $body, HTTP_TIMEOUT);
+  $response = mirror_json($action, $status, $text);
   $summary = isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
   if ($summary != 'success') {
     $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
@@ -269,7 +391,8 @@ function mirror_post($config, $action, $fields) {
 // ----------------------------------------------------------------- round ---
 
 // Push tables whose signature differs from the last acknowledged one.  Returns
-// the names of the tables sent.
+// array(names of the tables sent, the mirror's instance id from its answer or
+// null if nothing was sent or it gave none).
 function push_changed_tables($config, PDO $db) {
   $released = results_released($db);
   $acked = read_signatures($config);
@@ -288,22 +411,21 @@ function push_changed_tables($config, PDO $db) {
   }
   $raceinfo_changed = !isset($acked['_raceinfo']) || $acked['_raceinfo'] !== $current['_raceinfo'];
   if (count($changed) == 0 && !$raceinfo_changed) {
-    return array();
+    return array(array(), null);
   }
 
-  mirror_post($config, 'mirror.put',
-              array('payload' => json_or_throw(build_payload($db, $changed, $released))));
+  $response = mirror_post($config, 'mirror.put',
+                          array('payload' => json_or_throw(build_payload($db, $changed, $released))));
   // Only now does the mirror have these; remember them.
   write_signatures($config, $current);
-  return $changed;
+  $instance = isset($response['instance']) ? (string) $response['instance'] : null;
+  return array($changed, $instance);
 }
-
-// No usable answer from the mirror (unreachable, timed out, not JSON), as
-// opposed to the mirror answering that it refuses something.
-class MirrorTransportError extends RuntimeException {}
 
 // Multipart/form-data POST of one file (PHP streams only; no curl extension).
 // $fields are plain text parts.
+// The mirror refusing the file (an answer of failure, or HTTP 413 from its web
+// server) is a PhotoRefusedError; no usable answer is a MirrorTransportError.
 function mirror_post_file($config, $action, $fields, $filename, $contents, $content_type) {
   $boundary = '----derbymirror'.bin2hex(random_bytes(12));
   $body = '';
@@ -312,25 +434,17 @@ function mirror_post_file($config, $action, $fields, $filename, $contents, $cont
   }
   $body .= "--$boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"$filename\"\r\n"
          ."Content-Type: $content_type\r\n\r\n".$contents."\r\n--$boundary--\r\n";
-  $context = stream_context_create(array('http' => array(
-    'method' => 'POST',
-    'header' => "Content-Type: multipart/form-data; boundary=$boundary\r\n"
-               ."X-Derby-Mirror-Token: {$config['token']}\r\n",
-    'content' => $body,
-    'timeout' => HTTP_TIMEOUT,
-    'ignore_errors' => true)));
-  $text = @file_get_contents($config['mirror_url'].'/action.php', false, $context);
-  if ($text === false) {
-    throw new MirrorTransportError("Can't reach {$config['mirror_url']}");
+  list($status, $text) = mirror_http($config, 'POST', '',
+                                     "Content-Type: multipart/form-data; boundary=$boundary\r\n",
+                                     $body, PHOTO_HTTP_TIMEOUT);
+  if ($status == 413) {
+    throw new PhotoRefusedError("$action: mirror's web server refused it as too large (HTTP 413)");
   }
-  $response = json_decode($text, true);
-  if (!is_array($response)) {
-    throw new MirrorTransportError("$action: mirror sent a response that isn't JSON");
-  }
+  $response = mirror_json($action, $status, $text);
   $summary = isset($response['outcome']['summary']) ? $response['outcome']['summary'] : '';
   if ($summary != 'success') {
     $code = isset($response['outcome']['code']) ? $response['outcome']['code'] : 'unknown';
-    throw new RuntimeException("$action: mirror answered $summary ($code)");
+    throw new PhotoRefusedError("$action: mirror answered $summary ($code)");
   }
 }
 
@@ -385,48 +499,116 @@ function list_photo_files($dir) {
   return $files;
 }
 
-// Upload photos whose (relpath, size, mtime) differ from state_dir/photos.json.
-// Each is recorded only once its upload succeeded.  A file that can't be sent
-// is logged (path and reason, never the token) and skipped (but an unreachable
-// mirror aborts the step at once), so it doesn't hold
-// up the others; if any failed, the round fails at the end (and is retried
-// with backoff).  Returns the number uploaded.
+// Upload photos whose (relpath, size, mtime) differ from state_dir/photos.json,
+// for at most photo_budget_seconds per round (at least one attempt); the rest
+// wait for the next round.  Each is recorded only once its upload succeeded.
+// A file the mirror refuses (or can't be read) is logged (path and reason,
+// never the token) and counted in state_dir/photo-failures.json; after
+// photo_retry_cap failures, or at once if it's bigger than photo_max_bytes,
+// it's given up until the file changes.  An unreachable mirror stops the step
+// for this round without counting against any file.  Nothing here throws for
+// a photo problem: photos never fail a round.  Returns
+// array('sent', 'pending', 'given_up' => keys, 'error' => '' or a summary).
 function push_photos($config, PDO $db) {
   $dirs = photo_dirs($db);
   $path = state_path($config, 'photos.json');
+  $failures_path = state_path($config, 'photo-failures.json');
   $done = read_json_file($path);
-  $count = 0;
-  $failures = array();
+  $failures = read_json_file($failures_path);
+  $failures_changed = false;
+  $start = microtime(true);
+  $tried = 0;
+  $sent = 0;
+  $pending = 0;
+  $errors = array();
+  $stopped = null;   // why the step stopped early (mirror not answering)
+  $seen = array();
   foreach ($dirs as $kind => $dir) {
     $root = $dir === '' ? false : realpath($dir);
     foreach (list_photo_files($dir) as $relpath => $stat) {
       $key = "$kind:$relpath";
+      $seen[$key] = true;
       if (isset($done[$key]) && $done[$key] === $stat) {
         continue;
       }
+      if (isset($failures[$key]) && $failures[$key]['stat'] !== $stat) {
+        unset($failures[$key]);  // the file changed: a fresh start
+        $failures_changed = true;
+      }
+      if (isset($failures[$key]) && !empty($failures[$key]['given_up'])) {
+        continue;
+      }
+      if ($stopped !== null
+          || ($tried > 0 && microtime(true) - $start >= $config['photo_budget_seconds'])) {
+        ++$pending;
+        continue;
+      }
+      ++$tried;
       try {
+        if ($stat[0] > $config['photo_max_bytes']) {
+          throw new PhotoRefusedError("too large ({$stat[0]} bytes; the mirror takes up to"
+                                      ." {$config['photo_max_bytes']})");
+        }
         $contents = @file_get_contents("$root/$relpath");
         if ($contents === false) {
-          throw new RuntimeException("can't read file");
+          throw new PhotoRefusedError("can't read file");
         }
         mirror_post_file($config, 'mirror.photo', array('kind' => $kind, 'relpath' => $relpath),
                          'photo', $contents, photo_content_type($relpath));
       } catch (MirrorTransportError $e) {
-        throw $e;  // the mirror isn't answering: don't try the rest
+        // The mirror isn't answering: don't try the rest this round
+        $stopped = $e->getMessage();
+        ++$pending;
+        continue;
       } catch (Throwable $e) {
-        fwrite(STDERR, "derby-mirror: photo $key not sent: ".$e->getMessage()."\n");
-        $failures[] = $key;
+        $count = isset($failures[$key]) ? $failures[$key]['count'] + 1 : 1;
+        $too_big = $stat[0] > $config['photo_max_bytes'];
+        $given_up = $too_big || $count >= $config['photo_retry_cap'];
+        $failures[$key] = array('stat' => $stat, 'count' => $count,
+                                'error' => $e->getMessage(), 'given_up' => $given_up);
+        $failures_changed = true;
+        fwrite(STDERR, "derby-mirror: photo $key not sent: ".$e->getMessage()
+                       .($given_up ? " (given up after $count attempt(s); it is tried again"
+                                     ." once the file changes)" : '')."\n");
+        $errors[] = "$key: ".$e->getMessage();
+        if (!$given_up) {
+          ++$pending;
+        }
         continue;
       }
       $done[$key] = $stat;
       write_json_file($path, $done);
-      ++$count;
+      if (isset($failures[$key])) {
+        unset($failures[$key]);
+        $failures_changed = true;
+      }
+      ++$sent;
     }
   }
-  if (count($failures) > 0) {
-    throw new RuntimeException(count($failures).' photo(s) not sent, first: '.$failures[0]);
+  // Forget failures of files that are gone
+  foreach (array_keys($failures) as $key) {
+    if (!isset($seen[$key])) {
+      unset($failures[$key]);
+      $failures_changed = true;
+    }
   }
-  return $count;
+  if ($failures_changed) {
+    write_json_file($failures_path, (object) $failures);
+  }
+  $given_up = array();
+  foreach ($failures as $key => $failure) {
+    if (!empty($failure['given_up'])) {
+      $given_up[] = $key;
+    }
+  }
+  if ($stopped !== null) {
+    $error = "photos paused this round: $stopped";
+  } else if (count($errors) > 0) {
+    $error = count($errors).' photo(s) not sent, first: '.$errors[0];
+  } else {
+    $error = '';
+  }
+  return array('sent' => $sent, 'pending' => $pending, 'given_up' => $given_up, 'error' => $error);
 }
 
 // An exclusive lock on state_dir/derby-mirror.lock, so a round and
@@ -441,6 +623,11 @@ function acquire_lock($config, $timeout) {
   }
   $path = $dir.'/derby-mirror.lock';
   $handle = @fopen($path, 'c');
+  if ($handle === false) {
+    // Made by another user (e.g., root running --clear-votes through sudo):
+    // a read-only handle locks just as well.
+    $handle = @fopen($path, 'r');
+  }
   if ($handle === false) {
     throw new RuntimeException("Can't open $path");
   }
@@ -486,17 +673,28 @@ function rollback_write(PDO $db) {
   }
 }
 
-// Bring the votes cast on the mirror back to the venue.  Voters are matched on
-// their session identifier (voterids differ between the two databases).  For
-// each (voter, award) the mirror has votes for, the venue's votes are replaced
-// by the mirror's set; a venue vote the mirror doesn't have is never deleted.
+// Bring the votes cast on the mirror back to the venue.  $response is the
+// mirror.votes answer.  Voters are matched on their session identifier (voterids
+// differ between the two databases).
+//
+// - A mirror voter with no votes who isn't at the venue yet is skipped (anyone
+//   who opens the vote page may become a voter on the mirror).
+// - A voter this mirror instance brought to the venue (Voters.ip_addr
+//   "mirror:<instance>") gets, for every award on the venue's ballot, exactly
+//   the mirror's choices, even none (a withdrawn vote is withdrawn).
+// - A voter who came to the venue some other way (cast at the venue, or
+//   brought by an earlier mirror instance that has since lost its data) only
+//   has awards replaced where the mirror has choices: the mirror not having
+//   a vote never deletes one at the venue.  Neither does a voter missing from
+//   the mirror altogether.
 // All the venue writes happen in one transaction.
-function pull_votes($config, PDO $db) {
-  $response = mirror_get($config, 'mirror.votes');
+function pull_votes($config, PDO $db, $response) {
   if (!isset($response['voters']) || !is_array($response['voters'])
       || !isset($response['votes']) || !is_array($response['votes'])) {
     throw new RuntimeException('mirror.votes: unexpected response');
   }
+  $instance = isset($response['instance']) ? (string) $response['instance'] : '';
+  $tag = $instance === '' ? 'mirror' : "mirror:$instance";
 
   // identifier => awardid => [racerid, ...]
   $wanted = array();
@@ -506,7 +704,11 @@ function pull_votes($config, PDO $db) {
 
   begin_write($db);
   try {
-    $find_voter = $db->prepare('SELECT voterid FROM Voters WHERE identifier = :identifier');
+    $stmt = $db->prepare('SELECT awardid FROM BallotAwards WHERE ballotid = :ballotid');
+    $stmt->execute(array(':ballotid' => BALLOTID));
+    $ballot_awards = array_map('intval', $stmt->fetchAll(PDO::FETCH_COLUMN));
+
+    $find_voter = $db->prepare('SELECT voterid, ip_addr FROM Voters WHERE identifier = :identifier');
     $add_voter = $db->prepare('INSERT INTO Voters(ballotid, identifier, when_cast, ip_addr)'
                               .' VALUES(:ballotid, :identifier, :when_cast, :ip_addr)');
     $find_votes = $db->prepare('SELECT racerid FROM Votes'
@@ -518,29 +720,38 @@ function pull_votes($config, PDO $db) {
 
     foreach ($response['voters'] as $voter) {
       $identifier = (string) $voter['identifier'];
+      $mine = isset($wanted[$identifier]) ? $wanted[$identifier] : array();
       $find_voter->execute(array(':identifier' => $identifier));
-      $voterid = $find_voter->fetchColumn();
-      if ($voterid === false) {
+      $row = $find_voter->fetch(PDO::FETCH_NUM);
+      $find_voter->closeCursor();
+      if ($row === false) {
+        if (count($mine) == 0) {
+          continue;
+        }
         $add_voter->execute(array(':ballotid' => BALLOTID,
                                   ':identifier' => $identifier,
                                   ':when_cast' => $voter['when_cast'],
-                                  ':ip_addr' => 'mirror'));
+                                  ':ip_addr' => $tag));
         $voterid = $db->lastInsertId();
+        $exact = true;
+      } else {
+        $voterid = $row[0];
+        $exact = $row[1] === $tag;
       }
-      if (!isset($wanted[$identifier])) {
-        continue;
-      }
-      foreach ($wanted[$identifier] as $awardid => $racerids) {
+      foreach ($ballot_awards as $awardid) {
+        $want = isset($mine[$awardid]) ? $mine[$awardid] : array();
+        if (!$exact && count($want) == 0) {
+          continue;
+        }
         $find_votes->execute(array(':voterid' => $voterid, ':awardid' => $awardid));
         $have = array_map('intval', $find_votes->fetchAll(PDO::FETCH_COLUMN));
-        $want = $racerids;
         sort($have);
         sort($want);
         if ($have === $want) {
           continue;
         }
         $delete_votes->execute(array(':voterid' => $voterid, ':awardid' => $awardid));
-        foreach ($racerids as $racerid) {
+        foreach ($want as $racerid) {
           $add_vote->execute(array(':awardid' => $awardid, ':racerid' => $racerid,
                                    ':voterid' => $voterid));
         }
@@ -588,29 +799,89 @@ function clear_votes($config) {
   fclose($lock);
 }
 
+// If the venue is now using a different database (another event), clear the
+// mirror's votes (they belong to the old event) and forget what the mirror has,
+// so this round sends the new event in full.  The first time, just remember it.
+function check_venue_database($config, PDO $db, &$state) {
+  $identity = venue_identity($db);
+  if (!isset($state['venue'])) {
+    $state['venue'] = $identity;
+    write_agent_state($config, $state);
+    return;
+  }
+  if ($state['venue'] === $identity) {
+    return;
+  }
+  fwrite(STDERR, "derby-mirror: VENUE DATABASE CHANGED (was {$state['venue']}, now $identity):"
+                 ." clearing the mirror's votes and sending the new event in full\n");
+  mirror_post($config, 'mirror.clear-votes', array());
+  reset_sent_state($config);
+  $state['venue'] = $identity;
+  write_agent_state($config, $state);
+}
+
+// If the mirror's instance id isn't the one last acknowledged (its database
+// was lost and re-created, or this is the first contact), forget what it has,
+// so this round sends everything again.  A mirror that reports no instance id
+// at all (an older version) is left alone.
+function check_mirror_instance($config, $response, &$state) {
+  if (!array_key_exists('instance', $response)) {
+    return;
+  }
+  $instance = (string) $response['instance'];
+  if (isset($state['instance']) && $state['instance'] === $instance) {
+    return;
+  }
+  if (isset($state['instance'])) {
+    fwrite(STDERR, "derby-mirror: the mirror lost its data (instance {$state['instance']},"
+                   ." now ".($instance === '' ? 'empty' : $instance)."): sending everything again\n");
+  }
+  reset_sent_state($config);
+  unset($state['instance']);
+  write_agent_state($config, $state);
+}
+
+// One round.  Returns the status fields; throws if tables or votes failed
+// (photos never do).
 function sync_round($config, $force_all) {
   if ($force_all) {
-    write_signatures($config, array());
+    reset_sent_state($config);
   }
+  $state = read_agent_state($config);
   $db = open_venue_db($config);
-  $sent = push_changed_tables($config, $db);
-  // The push is acknowledged and remembered by now; a failure here fails the
-  // round (and backs off) without undoing that.
-  pull_votes($config, $db);
+  check_venue_database($config, $db, $state);
+  $response = mirror_get($config, 'mirror.votes');
+  check_mirror_instance($config, $response, $state);
+  pull_votes($config, $db, $response);
+  list($sent, $instance) = push_changed_tables($config, $db);
+  // The push is acknowledged and remembered by now.
+  if ($instance !== null && $instance !== '' &&
+      (!isset($state['instance']) || $state['instance'] !== $instance)) {
+    $state['instance'] = $instance;
+    write_agent_state($config, $state);
+  }
   $photos = push_photos($config, $db);
-  return array($sent, $photos);
+  return array('tables_sent' => $sent,
+               'photos_sent' => $photos['sent'],
+               'photos_pending' => $photos['pending'],
+               'photos_given_up' => $photos['given_up'],
+               'photo_error' => $photos['error']);
 }
 
 function run_once($config, $force_all) {
   try {
     $lock = acquire_lock($config, null);  // held until the round ends
-    list($sent, $photos) = sync_round($config, $force_all);
-    write_status($config, true, $sent, $photos, '');
+    update_status($config, array('state' => 'running', 'last_attempt' => date('c')));
+    $fields = sync_round($config, $force_all);
+    update_status($config, array('ok' => true, 'state' => 'ok', 'time' => date('c'),
+                                 'error' => '') + $fields);
     return true;
   } catch (Throwable $e) {
     fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
     try {
-      write_status($config, false, array(), 0, $e->getMessage());
+      update_status($config, array('ok' => false, 'state' => 'failing', 'time' => date('c'),
+                                   'tables_sent' => array(), 'photos_sent' => 0,
+                                   'error' => $e->getMessage()));
     } catch (Throwable $e2) {
       fwrite(STDERR, 'derby-mirror: '.$e2->getMessage()."\n");
     }
@@ -618,6 +889,7 @@ function run_once($config, $force_all) {
   }
 }
 
+// Only tables and votes drive the backoff; photo trouble never does.
 function run_loop($config, $force_all) {
   $delay = SYNC_INTERVAL;
   $failing = false;
@@ -638,10 +910,10 @@ function run_loop($config, $force_all) {
 function print_status($config) {
   $status = read_json_file(state_path($config, 'status.json'));
   if (!$status) {
-    fwrite(STDERR, "derby-mirror: no round has run yet\n");
+    fwrite(STDERR, "derby-mirror: the agent has never run (no status yet)\n");
     return 1;
   }
-  echo json_encode($status, JSON_PRETTY_PRINT), "\n";
+  echo json_encode($status, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
   return 0;
 }
 
@@ -687,7 +959,17 @@ function main($argv) {
       fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
       return 1;
     }
-  } else if ($once) {
+  }
+  try {
+    // Before the first round ends (it may take a while), --status shows
+    // that the agent is up.
+    update_status($config, array('state' => 'running', 'started' => date('c'),
+                                 'last_attempt' => date('c')));
+  } catch (Throwable $e) {
+    fwrite(STDERR, 'derby-mirror: '.$e->getMessage()."\n");
+    return 1;
+  }
+  if ($once) {
     return run_once($config, $force_all) ? 0 : 1;
   } else {
     run_loop($config, $force_all);  // never returns
