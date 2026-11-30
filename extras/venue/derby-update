@@ -84,17 +84,53 @@ prune() {
   done
 }
 
+# sqlite_copy DB DEST: consistent copy of a live SQLite database through the
+# online backup, waiting up to 15 s for DerbyNet's writes; one retry.
+sqlite_copy() {
+  local db="$1" dest="$2" try
+  for try in 1 2; do
+    rm -f "$dest"
+    if sqlite3 -cmd ".timeout 15000" "$db" ".backup '$dest'"; then
+      return 0
+    fi
+    [ "$try" = 1 ] && sleep 1
+  done
+  return 1
+}
+
+# enough_space_for_backup: the backup disk has room for a staging copy of the
+# data directories plus the tarball (at most as big again).
+enough_space_for_backup() {
+  local need=0 dir size avail
+  for dir in $DERBY_DATA_DIRS; do
+    [ -d "$dir" ] || continue
+    size="$(du -sk "$dir" 2>/dev/null | cut -f1)"
+    need=$((need + ${size:-0}))
+  done
+  need=$((need * 2 + 1024))
+  avail="$(df -Pk "$DERBY_BACKUP_DIR" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [ -z "$avail" ] || [ "$avail" -lt "$need" ]; then
+    echo "derby-update: not enough space in $DERBY_BACKUP_DIR for a backup (need ${need} KB, have ${avail:-unknown} KB)" >&2
+    return 1
+  fi
+}
+
 # backup_data: tarball of the data directories, with every SQLite database
 # copied through sqlite3's online backup so the copy is consistent even while
 # the server is using it.  The archive holds only the data directories (by
 # path, never "./" or their parents), so extracting it at / can't touch the
-# permissions of / or any parent directory.  Prints the tarball path; on any
-# failure removes the partial archive and returns 1.
+# permissions of / or any parent directory.  The copy is staged on the backup
+# disk (not in /tmp, a small tmpfs), after checking there's room.  Prints the
+# tarball path; on any failure removes the partial archive and the staging
+# directory and returns 1.
 backup_data() {
   local stage out dir db members=()
   mkdir -p "$DERBY_BACKUP_DIR" || return 1
-  out="$(mktemp "$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S)-XXXX.tar.gz")" || return 1
-  stage="$(mktemp -d)" || return 1
+  enough_space_for_backup || return 1
+  stage="$(mktemp -d "$DERBY_BACKUP_DIR/.stage.XXXX")" || return 1
+  if ! out="$(mktemp "$DERBY_BACKUP_DIR/derbynet-$(date +%Y%m%d-%H%M%S)-XXXX.tar.gz")"; then
+    rm -rf "$stage"; return 1
+  fi
   for dir in $DERBY_DATA_DIRS; do
     [ -d "$dir" ] || continue
     if ! { mkdir -p "$stage$dir" && cp -a "$dir/." "$stage$dir/"; }; then
@@ -102,7 +138,7 @@ backup_data() {
     fi
     find "$stage$dir" -type f \( -name '*-wal' -o -name '*-shm' -o -name '*-journal' \) -delete
     while IFS= read -r -d '' db; do
-      if ! sqlite3 "$db" ".backup '$stage$db.new'" || ! mv -f "$stage$db.new" "$stage$db"; then
+      if ! sqlite_copy "$db" "$stage$db.new" || ! mv -f "$stage$db.new" "$stage$db"; then
         echo "derby-update: could not back up database $db" >&2
         rm -rf "$stage" "$out"; return 1
       fi
@@ -123,7 +159,10 @@ backup_data() {
 }
 
 # cmd_restore BACKUP: put a data backup back in place (after taking a fresh
-# safety backup).  Refuses mid-heat unless DERBY_FORCE=1.
+# safety backup).  Refuses mid-heat unless DERBY_FORCE=1.  Nothing writes the
+# databases meanwhile: php-fpm and the mirror agent (if running) are stopped
+# around the extraction, and any journal or WAL file left beside a restored
+# database is removed (it belongs to the replaced file).
 cmd_restore() {
   local file="$1"
   if [ ! -f "$file" ]; then
@@ -137,9 +176,29 @@ cmd_restore() {
     return 6
   fi
   echo "safety backup: $safety"
+  local mirror_active=0 fpm_units f rc=0
+  if systemctl is-active --quiet derby-mirror 2>/dev/null; then
+    mirror_active=1
+    systemctl stop derby-mirror || true
+  fi
+  fpm_units="$(systemctl list-units --plain --no-legend --state=active 'php*-fpm.service' 2>/dev/null \
+               | awk '{ print $1 }')"
+  for f in $fpm_units; do systemctl stop "$f" || true; done
+  while IFS= read -r f; do
+    case "$f" in
+      *.sqlite|*.sqlite3|*.db) rm -f -- "/$f-journal" "/$f-wal" "/$f-shm" ;;
+    esac
+  done < <(tar -tzf "$file" 2>/dev/null)
   # --no-overwrite-dir: never change the mode/owner of directories that exist
-  tar -xzf "$file" -C / --no-overwrite-dir
-  systemctl restart 'php*-fpm.service' || true
+  tar -xzf "$file" -C / --no-overwrite-dir || rc=$?
+  for f in $fpm_units; do systemctl start "$f" || true; done
+  if [ "$mirror_active" = 1 ]; then
+    systemctl start derby-mirror || true
+  fi
+  if [ "$rc" != 0 ]; then
+    echo "derby-update: extracting $file failed; the safety backup is $safety" >&2
+    return 7
+  fi
   echo "restored $file"
 }
 
