@@ -89,9 +89,29 @@ WantedBy=multi-user.target
 UNIT
 }
 
-# write_mirror_service: systemd unit for the mirror agent.  Runs as root
-# because it reads the root-only /etc/derby-mirror.conf and writes the venue
-# database.  Stays inactive until that config exists.
+# ensure_mirror_user: the derbymirror system user the mirror agent runs as,
+# with its own group (which may read /etc/derby-mirror.conf) and in www-data
+# (to write DerbyNet's database, as the web server does).
+ensure_mirror_user() {
+  id derbymirror >/dev/null 2>&1 && return 0
+  useradd --system --no-create-home --shell /usr/sbin/nologin --user-group --groups www-data derbymirror
+}
+
+# fix_mirror_config_perms: an existing /etc/derby-mirror.conf (it holds the
+# token) becomes readable by root and the agent only.
+fix_mirror_config_perms() {
+  local f="$DERBY_ETC/derby-mirror.conf"
+  [ -f "$f" ] || return 0
+  chown root:derbymirror "$f"
+  chmod 0640 "$f"
+}
+
+# write_mirror_service: systemd unit for the mirror agent.  Runs as the
+# unprivileged derbymirror user, primary group www-data (the venue database
+# and its directory are group-writable for www-data); UMask 0002 keeps the
+# journal files it creates there writable by the web server.  Its state lives
+# in /var/lib/derby-mirror (StateDirectory, owned by derbymirror).  Stays
+# inactive until /etc/derby-mirror.conf exists.
 write_mirror_service() {
   mkdir -p "$DERBY_SYSTEMD"
   cat > "$DERBY_SYSTEMD/derby-mirror.service" <<'UNIT'
@@ -102,7 +122,10 @@ Wants=network-online.target
 ConditionPathExists=/etc/derby-mirror.conf
 
 [Service]
-User=root
+User=derbymirror
+Group=www-data
+UMask=0002
+StateDirectory=derby-mirror
 ExecStart=/usr/local/sbin/derby-mirror
 Restart=always
 RestartSec=5
@@ -135,11 +158,15 @@ main() {
   write_timer_conf
   id derbytimer >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --groups dialout derbytimer
   write_timer_service
+  ensure_mirror_user
+  fix_mirror_config_perms
   write_mirror_service
   systemctl daemon-reload
   systemctl enable derbynet-timer
-  # inactive until /etc/derby-mirror.conf exists (ConditionPathExists)
+  # inactive until /etc/derby-mirror.conf exists (ConditionPathExists); a
+  # running agent picks up the new unit (user) on restart
   systemctl enable derby-mirror
+  systemctl try-restart derby-mirror || true
   systemctl restart derbynet-timer
   "$DERBY_SBIN/derby-update" --status
 }
