@@ -55,8 +55,9 @@ $in_json = $inc != 'timer-message' && (strpos($inc, 'snapshot') === false)
            // These are to provide an error message for older derby-timer.jar
            && $inc != 'login' && $inc != 'roles';
 
-if ($is_action && mirror_mode() && !mirror_action_allowed($inc)) {
-  // Refuse before anything else, and without echoing any POST fields.
+if (mirror_mode() && ($is_action ? !mirror_action_allowed($inc)
+                                   : !mirror_query_allowed($inc, $_GET))) {
+  // Refuse before anything else, and without echoing any request fields.
   header('Content-Type: application/json; charset=utf-8');
   json_not_authorized();
   echo json_encode($json_out, JSON_PRETTY_PRINT);

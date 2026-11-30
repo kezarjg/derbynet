@@ -5,6 +5,7 @@
 
 require_once('inc/voterid.inc');
 require_once('inc/schema_version.inc');
+require_once('inc/mirror.inc');
 
 $pwd = isset($_GET['password']) ? $_GET['password'] : '';
 
@@ -19,7 +20,15 @@ if (schema_version() < 6) {
     $ballot_code = $_GET['ballot_code'];
   }
 
-  list($voterid, $ballotid) = retrieve_voterid($ballot_code);
+  if (mirror_mode()) {
+    // On the public mirror, looking at the ballot doesn't create a Voters row
+    // (vote.cast does), so anonymous requests can't pile up voters.
+    $voter = read_single_row('SELECT voterid, ballotid FROM Voters WHERE identifier = :ballotcode',
+                             array(':ballotcode' => $ballot_code));
+    list($voterid, $ballotid) = $voter === false ? array(-1, BALLOTID) : $voter;
+  } else {
+    list($voterid, $ballotid) = retrieve_voterid($ballot_code);
+  }
 
   if (!$voterid) {
     json_failure('invalid', "Invalid ballot code");

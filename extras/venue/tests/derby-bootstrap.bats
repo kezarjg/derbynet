@@ -77,7 +77,7 @@ setup() {
   grep -qx 'WantedBy=multi-user.target' "$f"
 }
 
-@test "write_mirror_service runs the agent as root, only once its config exists" {
+@test "write_mirror_service runs the agent as derbymirror in www-data, only once its config exists" {
   export DERBY_SYSTEMD="$BATS_TEST_TMPDIR/systemd"
   write_mirror_service
   f="$DERBY_SYSTEMD/derby-mirror.service"
@@ -86,6 +86,57 @@ setup() {
   grep -qx 'Restart=always' "$f"
   grep -qx 'RestartSec=5' "$f"
   grep -qx 'After=network-online.target nginx.service' "$f"
-  grep -qx 'User=root' "$f"
+  grep -qx 'User=derbymirror' "$f"
+  grep -qx 'Group=www-data' "$f"
+  grep -qx 'SupplementaryGroups=derbymirror' "$f"
+  grep -qx 'StateDirectory=derby-mirror' "$f"
+  grep -qx 'UMask=0002' "$f"
+  ! grep -q 'User=root' "$f"
   grep -qx 'WantedBy=multi-user.target' "$f"
+}
+
+@test "ensure_mirror_user creates derbymirror with its own group, in www-data" {
+  stub id 'exit 1'
+  stub useradd 'echo "$*" >> "$BATS_TEST_TMPDIR/useradd.log"'
+  ensure_mirror_user
+  grep -q -- '--system' "$BATS_TEST_TMPDIR/useradd.log"
+  grep -q -- '--user-group' "$BATS_TEST_TMPDIR/useradd.log"
+  grep -q -- '--groups www-data' "$BATS_TEST_TMPDIR/useradd.log"
+  grep -q -- '--shell /usr/sbin/nologin' "$BATS_TEST_TMPDIR/useradd.log"
+  grep -q 'derbymirror$' "$BATS_TEST_TMPDIR/useradd.log"
+}
+
+@test "ensure_mirror_user adds an existing user missing from www-data" {
+  stub id 'echo derbymirror'
+  stub useradd 'echo called >> "$BATS_TEST_TMPDIR/useradd.log"'
+  stub usermod 'echo "$*" >> "$BATS_TEST_TMPDIR/usermod.log"'
+  ensure_mirror_user
+  [ ! -e "$BATS_TEST_TMPDIR/useradd.log" ]
+  grep -qx -- '-aG www-data derbymirror' "$BATS_TEST_TMPDIR/usermod.log"
+}
+
+@test "ensure_mirror_user leaves an existing user in www-data alone" {
+  stub id 'echo derbymirror www-data'
+  stub usermod 'echo called >> "$BATS_TEST_TMPDIR/usermod.log"'
+  stub useradd 'echo called >> "$BATS_TEST_TMPDIR/useradd.log"'
+  ensure_mirror_user
+  [ ! -e "$BATS_TEST_TMPDIR/useradd.log" ]
+  [ ! -e "$BATS_TEST_TMPDIR/usermod.log" ]
+}
+
+@test "fix_mirror_config_perms makes an existing config 0640 root:derbymirror" {
+  mkdir -p "$DERBY_ETC"
+  echo 'token = "x"' > "$DERBY_ETC/derby-mirror.conf"
+  chmod 0600 "$DERBY_ETC/derby-mirror.conf"
+  stub chown 'echo "$*" >> "$BATS_TEST_TMPDIR/chown.log"'
+  fix_mirror_config_perms
+  [ "$(stat -c %a "$DERBY_ETC/derby-mirror.conf")" = 640 ]
+  grep -qx "root:derbymirror $DERBY_ETC/derby-mirror.conf" "$BATS_TEST_TMPDIR/chown.log"
+}
+
+@test "fix_mirror_config_perms does nothing without a config" {
+  stub chown 'echo called >> "$BATS_TEST_TMPDIR/chown.log"'
+  fix_mirror_config_perms
+  [ ! -e "$BATS_TEST_TMPDIR/chown.log" ]
+  [ ! -e "$DERBY_ETC/derby-mirror.conf" ]
 }

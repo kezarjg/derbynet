@@ -1,3 +1,4 @@
+<?php require_once('inc/mirror-gate.inc'); ?>
 <!DOCTYPE html>
 <html>
 <head>

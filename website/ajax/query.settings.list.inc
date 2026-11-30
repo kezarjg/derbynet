@@ -1,6 +1,9 @@
 <?php
 
-$settings = array('db-connection' => $db_connection_string);
+require_once('inc/mirror.inc');
+
+// The public mirror doesn't say where its database lives.
+$settings = mirror_mode() ? array() : array('db-connection' => $db_connection_string);
 
 if (isset($_GET['key'])) {
   $stmt = $db->prepare('SELECT itemvalue FROM RaceInfo WHERE itemkey = :key');

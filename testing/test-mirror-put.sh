@@ -84,4 +84,43 @@ put "$PAYLOAD3" | check_jsuccess
 [ "`mirror_db 'SELECT COUNT(*) FROM Votes WHERE awardid = 2'`" = 0 ] || test_fails "vote for dropped award remains"
 [ "`mirror_db 'SELECT COUNT(*) FROM Votes WHERE awardid = 1'`" = 1 ] || test_fails "vote for kept award removed"
 
+# --- Instance id: mirror-local, returned by mirror.put and mirror.votes ---
+INSTANCE=`put "$PAYLOAD2" | jq -r '.instance // empty'`
+[ ${#INSTANCE} -ge 16 ] || test_fails "mirror.put returned no instance id: '$INSTANCE'"
+[ "`put "$PAYLOAD2" | jq -r '.instance'`" = "$INSTANCE" ] || test_fails "instance id not stable"
+put '{"raceinfo":{"mirror-instance":"from-the-venue"}}' | check_jsuccess
+[ "`put "$PAYLOAD2" | jq -r '.instance'`" = "$INSTANCE" ] || test_fails "the venue changed the instance id"
+votes_query() {
+    curl -s -H "X-Derby-Mirror-Token: $MIRROR_TOKEN" "$MIRROR_URL/action.php?query=mirror.votes"
+}
+[ "`votes_query | jq -r '.instance'`" = "$INSTANCE" ] || test_fails "mirror.votes lacks the instance id"
+
+# --- RaceInfo keys sent as null are deleted (allowlisted keys only) ---
+put '{"raceinfo":{"scoring":"2","lane_count":"4"}}' | check_jsuccess
+[ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'scoring'"`" = 2 ] || test_fails "scoring not set"
+put '{"raceinfo":{"scoring":null,"lane_count":"4","photo-directory":null,"schema":null}}' | check_jsuccess
+[ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemkey = 'scoring'"`" = 0 ] \
+    || test_fails "a null RaceInfo key was not deleted"
+[ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'lane_count'"`" = 4 ] || test_fails "lane_count lost"
+[ "`mirror_db "SELECT itemvalue FROM RaceInfo WHERE itemkey = 'photo-directory'"`" = "$RACERS_DIR" ] \
+    || test_fails "a non-allowlisted null key deleted photo-directory"
+[ "`mirror_db "SELECT COUNT(*) FROM RaceInfo WHERE itemkey = 'schema'"`" = 1 ] \
+    || test_fails "a non-allowlisted null key deleted schema"
+
+# --- Looking at the ballot doesn't create a voter on the mirror ---
+put '{"raceinfo":{"balloting":"closed"}}' | check_jsuccess
+VOTERS_BEFORE=`mirror_db 'SELECT COUNT(*) FROM Voters'`
+for i in 1 2 3; do curl -s "$MIRROR_URL/action.php?query=ballot.get" >/dev/null; done
+put '{"raceinfo":{"balloting":"open"}}' | check_jsuccess
+for i in 1 2 3; do curl -s "$MIRROR_URL/action.php?query=ballot.get" >/dev/null; done
+[ "`mirror_db 'SELECT COUNT(*) FROM Voters'`" = "$VOTERS_BEFORE" ] \
+    || test_fails "query.ballot.get created voters on the mirror"
+curl -s "$MIRROR_URL/action.php?query=ballot.get" | jq -e 'has("ballot")' >/dev/null \
+    || test_fails "query.ballot.get should still answer with a ballot"
+
+# --- An empty mirror (database lost): mirror.votes answers, with no instance ---
+mirror_db "DROP TABLE Votes; DROP TABLE Voters; DELETE FROM RaceInfo WHERE itemkey IN ('schema', 'mirror-instance')"
+votes_query | jq -e '.voters == [] and .votes == [] and .instance == ""' >/dev/null \
+    || test_fails "mirror.votes on an empty mirror: `votes_query`"
+
 echo "test-mirror-put: OK"

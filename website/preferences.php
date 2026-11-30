@@ -1,4 +1,5 @@
 <?php @session_start();
+require_once('inc/mirror-gate.inc');
 
 // In contrast to query.snapshot.get.inc, this download link stands on its own
 // in order to have full control over the Content-Type headers, without

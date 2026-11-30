@@ -50,13 +50,16 @@ in `/var/lib/derbynet-timer` grow by about 1 KB a minute.
 | `sudo derby-update` | Installs the latest build. It backs up the data first, keeps the package for rollback, checks that the site answers, and refreshes its own copy. |
 | `sudo derby-update --version venue-1873-84857d2` | Installs a specific release, including test builds. |
 | `sudo derby-update --rollback` | Reinstalls the newest cached build older than the installed one. Code only; the data isn't touched. |
-| `sudo derby-update --restore /var/backups/derbynet/derbynet-….tar.gz` | Puts a data backup back. It takes a safety backup first and restarts php-fpm. |
+| `sudo derby-update --restore /var/backups/derbynet/derbynet-….tar.gz` | Puts a data backup back. It takes a safety backup first, stops php-fpm and the mirror agent (if it's running) while it extracts, removes stale SQLite journal/WAL files beside the restored databases, then starts them again. |
 | `derby-update --status` | Shows the installed version, the latest version and the newest backups. |
 | add `--force` | Runs even while a heat is staged or running. Normally it refuses. |
 
 - **Backups:** `/var/backups/derbynet/` keeps 20. Each one covers
   `/var/lib/derbynet` and `/var/www/html/derbynet/local`, and SQLite files
-  are copied with `sqlite3 .backup`.
+  are copied with `sqlite3 .backup`, waiting up to 15 s for DerbyNet's
+  writes, with one retry. The copy is staged in `/var/backups/derbynet/.stage.*`
+  (not the small tmpfs `/tmp`) and removed afterwards; the backup is refused if
+  that disk lacks room for twice the data.
 - **Package cache:** `/var/cache/derby-update/` keeps 5.
 - **Setup files:** DerbyNet's own package deletes `local/config-database.inc`
   and `local/config-roles.inc` on every upgrade (its `prerm` doesn't tell an
@@ -78,8 +81,33 @@ venue stays the authority. It needs php-cli with pdo_sqlite, which the
 `derbynet-server` package already pulls in. `derby-bootstrap` installs it and
 `derby-update` refreshes it, restarting the service only if it was running.
 
-The service stays inactive until `/etc/derby-mirror.conf` exists. Create it as
-root with mode 0600:
+The service runs as the system user `derbymirror` (created by
+`derby-bootstrap`, its own group plus `www-data`), with primary group
+`www-data`, so it can write the venue's SQLite database like the web server
+does; `SupplementaryGroups=derbymirror` lets it read its 0640 `root:derbymirror`
+config. To verify on the venue:
+`sudo systemd-run -p User=derbymirror -p Group=www-data -p SupplementaryGroups=derbymirror --wait --pipe cat /etc/derby-mirror.conf >/dev/null && echo readable`.
+Its state is in `/var/lib/derby-mirror` (owned by `derbymirror`). That
+needs the event's database file **and its directory** to be group-writable
+for `www-data`. DerbyNet's own setup creates event folders 0777 and databases
+0666, so normally there's nothing to do. Check with
+`ls -ld /var/lib/derbynet/2027/Pack166 /var/lib/derbynet/2027/Pack166/*.sqlite3`;
+if either lacks group write, run `sudo chgrp www-data <path>` and
+`sudo chmod g+w <path>` on it. An agent that can't write the database fails
+every round with "attempt to write a readonly database" in
+`journalctl -u derby-mirror`.
+
+**Upgrading a box set up before this** (the agent used to run as root): run
+`derby-bootstrap` again. It creates the user, rewrites the unit, makes an
+existing config `0640 root:derbymirror` and restarts a running agent.
+
+The service stays inactive until `/etc/derby-mirror.conf` exists. Create it
+readable by root and the agent only:
+
+```
+sudo install -m 0640 -o root -g derbymirror /dev/null /etc/derby-mirror.conf
+sudoedit /etc/derby-mirror.conf
+```
 
 ```
 mirror_url = "https://mirror.example.org/derbynet"
@@ -92,16 +120,40 @@ public_url = "https://derby.example.org"
 ```
 
 Quote the `token` value: PHP's `parse_ini_file` mangles unquoted special
-characters (`!`, `&`, `=`, `$` and others).
+characters (`!`, `&`, `=`, `$` and others). `mirror_url` must be `https://`
+(plain `http://` is refused, except to `127.0.0.1` or `localhost` for tests),
+and the agent never follows a redirect, so the token goes nowhere else.
+
+What the agent does on its own, every 2 s (backing off up to 30 s while
+tables or votes fail):
+
+- **Votes:** each voter's choices on the mirror replace theirs at the venue,
+  for every award on the venue's ballot, including a withdrawn vote. A voter
+  the mirror doesn't have, or a mirror voter without any vote, changes nothing.
+- **Photos** get at most about 3 s per round; the rest follow in later rounds,
+  and photo trouble never holds up tables or votes. A photo the mirror refuses
+  5 times, or one over 15 MiB, is given up until the file changes (see
+  `photos_given_up` and `photo_error` in `--status`).
+- **The mirror lost its data** (it was re-created empty): the agent notices
+  the mirror's new instance id and sends every table and photo again. Votes at
+  the venue are kept; a voter the old mirror brought in keeps their venue votes;
+  only an award they vote for again on the new mirror is replaced (they can't
+  withdraw a vote there).
+- **The venue switched events** (another database in `setup.php`): the agent
+  logs `VENUE DATABASE CHANGED`, clears the mirror's votes (they belong to the
+  old event, which already has every vote pulled up to then; a vote cast in the
+  last couple of seconds before the switch is lost), and sends the new event in
+  full.
 
 | Command | What it does |
 | --- | --- |
-| `sudo systemctl start derby-mirror` | Starts the agent (after the config exists). |
-| `sudo systemctl stop derby-mirror` | Stops it. |
+| `sudo systemctl enable --now derby-mirror` | Starts the agent now and at every boot (after the config exists). |
+| `sudo systemctl disable --now derby-mirror` | Stops it and keeps it off across reboots. (`derby-bootstrap` enables it, so a plain `stop` lasts only until the next boot.) |
 | `systemctl status derby-mirror` | Shows whether it is running. |
-| `sudo derby-mirror --status` | Shows the agent's sync state. |
-| `sudo derby-mirror --once` | Runs a single sync and exits. |
-| `sudo derby-mirror --clear-votes` | Clears the votes on the mirror first, then on the venue. It takes the agent lock, so it waits up to a minute for a running sync to finish. |
+| `sudo derby-mirror --status` | Shows the agent's state: `state` (`running` while a round is under way, then `ok` or `failing`), `started`, `last_attempt`, the last round's result (`ok`, `error`, `tables_sent`) and the photo step (`photos_sent`, `photos_pending`, `photos_given_up`, `photo_error`). It reports "never run" only if the agent has never started. |
+| `sudo -u derbymirror derby-mirror --once` | Runs a single sync and exits. |
+| `sudo -u derbymirror derby-mirror --force-all` | With `--once` (or the loop): forgets what the mirror has, tables and photos, and sends everything again. Rarely needed: an empty mirror is noticed by itself. |
+| `sudo -u derbymirror derby-mirror --clear-votes` | Clears the votes on the mirror first, then on the venue. It takes the agent lock, so it waits up to 60 s for a running sync to finish. Plain `sudo` (as root) also works. |
 
 ## Tests
 

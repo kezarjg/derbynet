@@ -42,7 +42,13 @@ if (isset($_GET['racerid'])) {
 
 $has_classids = isset($_GET['classids']);
 if ($has_classids) {
-  $classids = $_GET['classids'];
+  // classids is interpolated into SQL below: reduce it to a list of integers.
+  // An empty list matches no racer (IN (-1)), rather than meaning "no filter".
+  $classids = implode(',', array_map('intval',
+                                     array_filter(explode(',', $_GET['classids']), 'strlen')));
+  if ($classids === '') {
+    $classids = '-1';
+  }
 }
 
 
