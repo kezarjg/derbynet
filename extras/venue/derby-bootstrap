@@ -93,7 +93,10 @@ UNIT
 # with its own group (which may read /etc/derby-mirror.conf) and in www-data
 # (to write DerbyNet's database, as the web server does).
 ensure_mirror_user() {
-  id derbymirror >/dev/null 2>&1 && return 0
+  if id derbymirror >/dev/null 2>&1; then
+    id -nG derbymirror | tr ' ' '\n' | grep -qx www-data || usermod -aG www-data derbymirror
+    return 0
+  fi
   useradd --system --no-create-home --shell /usr/sbin/nologin --user-group --groups www-data derbymirror
 }
 
@@ -124,6 +127,8 @@ ConditionPathExists=/etc/derby-mirror.conf
 [Service]
 User=derbymirror
 Group=www-data
+# Group= alone drops derbymirror's own group; the 0640 root:derbymirror config needs it.
+SupplementaryGroups=derbymirror
 UMask=0002
 StateDirectory=derby-mirror
 ExecStart=/usr/local/sbin/derby-mirror

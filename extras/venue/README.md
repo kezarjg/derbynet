@@ -84,7 +84,10 @@ venue stays the authority. It needs php-cli with pdo_sqlite, which the
 The service runs as the system user `derbymirror` (created by
 `derby-bootstrap`, its own group plus `www-data`), with primary group
 `www-data`, so it can write the venue's SQLite database like the web server
-does. Its state is in `/var/lib/derby-mirror` (owned by `derbymirror`). That
+does; `SupplementaryGroups=derbymirror` lets it read its 0640 `root:derbymirror`
+config. To verify on the venue:
+`sudo systemd-run -p User=derbymirror -p Group=www-data -p SupplementaryGroups=derbymirror --wait --pipe cat /etc/derby-mirror.conf >/dev/null && echo readable`.
+Its state is in `/var/lib/derby-mirror` (owned by `derbymirror`). That
 needs the event's database file **and its directory** to be group-writable
 for `www-data`. DerbyNet's own setup creates event folders 0777 and databases
 0666, so normally there's nothing to do. Check with

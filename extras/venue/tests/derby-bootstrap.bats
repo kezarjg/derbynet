@@ -88,6 +88,7 @@ setup() {
   grep -qx 'After=network-online.target nginx.service' "$f"
   grep -qx 'User=derbymirror' "$f"
   grep -qx 'Group=www-data' "$f"
+  grep -qx 'SupplementaryGroups=derbymirror' "$f"
   grep -qx 'StateDirectory=derby-mirror' "$f"
   grep -qx 'UMask=0002' "$f"
   ! grep -q 'User=root' "$f"
@@ -105,11 +106,22 @@ setup() {
   grep -q 'derbymirror$' "$BATS_TEST_TMPDIR/useradd.log"
 }
 
-@test "ensure_mirror_user leaves an existing user alone" {
-  stub id 'exit 0'
+@test "ensure_mirror_user adds an existing user missing from www-data" {
+  stub id 'echo derbymirror'
+  stub useradd 'echo called >> "$BATS_TEST_TMPDIR/useradd.log"'
+  stub usermod 'echo "$*" >> "$BATS_TEST_TMPDIR/usermod.log"'
+  ensure_mirror_user
+  [ ! -e "$BATS_TEST_TMPDIR/useradd.log" ]
+  grep -qx -- '-aG www-data derbymirror' "$BATS_TEST_TMPDIR/usermod.log"
+}
+
+@test "ensure_mirror_user leaves an existing user in www-data alone" {
+  stub id 'echo derbymirror www-data'
+  stub usermod 'echo called >> "$BATS_TEST_TMPDIR/usermod.log"'
   stub useradd 'echo called >> "$BATS_TEST_TMPDIR/useradd.log"'
   ensure_mirror_user
   [ ! -e "$BATS_TEST_TMPDIR/useradd.log" ]
+  [ ! -e "$BATS_TEST_TMPDIR/usermod.log" ]
 }
 
 @test "fix_mirror_config_perms makes an existing config 0640 root:derbymirror" {
