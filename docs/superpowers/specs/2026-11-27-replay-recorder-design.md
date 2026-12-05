@@ -1,7 +1,7 @@
 # Replay recorder add-on — design
 
 Date: 2026-11-27, revised 2026-12-05 after the camera arrived and was tested
-Status: draft v2, awaiting approval
+Status: draft v3, awaiting approval (v3 adds the camera setup page and RTSP)
 Related: `2026-11-27-venue-cloud-mirror-design.md` (the venue PC and the
 mirror), `2026-11-29-venue-build-and-update-design.md` (how the venue PC is
 built and updated), and a planned kiosk app for the onn streaming sticks,
@@ -51,11 +51,16 @@ before then.
   - recorder status for the coordinator
   - the free-space check, because it protects the disk that holds the race
     database
+  - the camera setup page (Claude's call: it's how the camera gets aimed,
+    focused and exposed under the LED panel at the venue; the control script is
+    only the fallback)
 - **Target, but optional:** the archive, meaning the `ReplayClips` table and
   linking clips to rounds and heats. The user expects it to fit in the 8
   weeks. Build it after the must-haves work end to end. If it slips, clips are
   still saved with their heat names and can be sorted out after the event.
-- **Later:** the RTSP/IP camera source, and a recorder on a separate machine.
+- **Target, after the USB must-haves:** the RTSP/IP camera source (upstream
+  issue #303). It isn't needed on race day, because the race uses the ELP.
+- **Later:** a recorder on a separate machine.
 
 ## Non-goals
 
@@ -66,6 +71,10 @@ before then.
 - More than one camera at a time.
 - Editing or trimming clips by hand.
 - 1080p recording. The venue PC can't encode it live (see Hardware test).
+- Finding IP cameras on the network automatically (ONVIF). The RTSP address
+  is typed in.
+- Setting an IP camera's own exposure or mode. That's done in the camera's own
+  web page.
 
 ## Anti-goals
 
@@ -226,15 +235,19 @@ A separate package (for example `derbynet-replay-recorder`) next to
   on the venue PC today.
 - **A control script** in the style of the `headless-camera` branch's
   `camera-ctl`: start, stop, status, a test clip, and camera settings.
-- **A config file** (for example `/etc/derbynet-replay.conf`):
-  - server URL
-  - Timer role credentials, as `/etc/derbynet.conf` holds them for
-    `derby-timer.jar`
-  - device path
+- **A config file** (for example `/etc/derbynet-replay.conf`) holding only the
+  server URL and the Timer role credentials, as `/etc/derbynet.conf` holds them
+  for `derby-timer.jar`.
+- **A camera settings file** owned by the recorder (for example
+  `/var/lib/derbynet-replay/camera.json`). It holds:
+  - the chosen source: USB device by its stable `by-id` path, or an RTSP
+    address with login, transport and latency
   - mode
-  - exposure
+  - exposure, gain, white balance and mains frequency
   - buffer length
-  - post-trigger time
+
+  The setup page edits it (below). The settings belong to the installation,
+  not to an event, so switching event databases keeps the camera setup.
 
 Both services run at lower CPU and IO priority than Apache and the timer.
 **Same machine first (Claude's call, 2026-12-05):** the first build supports
@@ -284,8 +297,8 @@ them. The changes:
   - Fixed gain and white balance from config, so the picture doesn't drift
     between heats.
 
-  The control script can preview a still frame, to help set exposure and
-  focus.
+  The setup page (below) shows a live preview to help set exposure and focus.
+  The control script can save a still frame as a fallback.
 - **Rolling buffer (Claude's call):** ffmpeg's segment muxer writes 1 s
   MPEG-TS segments into tmpfs (`/dev/shm` or a private tmpfs), with the start
   time of each segment recorded against the recorder's clock. It keeps about
@@ -345,12 +358,87 @@ them. The changes:
 - **Failure:** if the camera disappears or ffmpeg dies, the recorder restarts
   it (with backoff), reports trouble, and skips any replay it can't cut. It
   never blocks the timer or the server.
-- **RTSP/IP camera (fallback, upstream issue #303):** the same buffer works
-  on an RTSP source by copying its H.264 stream instead of encoding. A
-  per-source `latency_ms` shifts the cut window to make up for the stream
-  delay. It's 0 for USB. It's lower priority than USB, and can come in a
-  later pass.
+- **RTSP/IP camera source (upstream issue #303, "IP Cam replay camera", open
+  since 2024-01):** IP cameras already send H.264, so the recorder copies the
+  stream into the same segment buffer with no encoding. That's the lightest
+  source on the J1800. Cuts, clips, `PLAY_CLIP` and the archive are identical.
+  - **Transport:** TCP by default (`-rtsp_transport tcp`), which is more
+    reliable on Wi-Fi. UDP is an option.
+  - **Latency:** a per-source `latency_ms` shifts the cut window to make up for
+    the stream delay. It's 0 for USB. The preview helps set it: wave at the
+    camera and see how late the wave shows.
+  - **Dropouts:** the recorder reconnects with backoff and reports trouble,
+    the same as a missing USB camera.
+  - **Frame rate:** most IP cameras run at 25–30 fps, so their slow motion is
+    choppier than the ELP's. The docs should say so.
+  - **Testing without an IP camera:** MediaMTX serving a recorded clip, plus a
+    phone RTSP camera app. A real PoE camera test is worthwhile before
+    offering this upstream.
 - **C920 (development):** the same pipeline at 1280×720, 30 fps, MJPEG.
+
+### Camera setup page (decided 2026-12-05)
+
+Used while setting up the camera before the race. It's for the Race
+Coordinator role.
+
+```
+Replay camera                                   ● Recording  120.0 fps  disk 18 GB free
+┌──────────────────────────────┐  Camera   [ELP Global Shutter (USB) ▾]  ↻ rescan
+│                              │           ( ) RTSP: [rtsp://...         ] latency [ 0] ms
+│      live preview            │  Mode     [1280×720 @ 120 fps ▾]
+│      (~5 fps, for aiming     │  Exposure [====|-----] 1.5 ms   Gain [==|---]
+│       and focus)             │  White bal. [auto ▾]   Mains [60 Hz ▾]
+└──────────────────────────────┘  [Test replay]  [Save]
+```
+
+- **Camera choice:** a list of the USB cameras the recorder found, with a
+  rescan button, or an RTSP address (with login, transport and latency).
+- **Mode list:** built from the chosen camera's own formats (`v4l2-ctl
+  --list-formats-ext`), not a fixed list.
+- **Camera controls:** exposure, gain, white balance and mains frequency, for
+  USB only. The ranges come from the camera's own controls. They apply
+  immediately, so the effect shows in the preview. For RTSP these are set in
+  the camera's web page.
+- **Status line:** recording state, actual frame rate, free disk space, and any
+  trouble.
+- **Test replay:** sends DerbyNet's existing `TEST` command. The recorder cuts
+  the last few seconds and the replay displays play it as a `PLAY_CLIP`.
+- **Save** writes the settings to the recorder's camera settings file, so they
+  survive restarts. Unsaved changes still apply live, for trying things.
+
+**How it works (Claude's calls):**
+- **The preview comes from the recorder.** Only one program can open a USB
+  camera, so the page can't open it itself.
+  - **USB:** the recorder already gets JPEG frames from the camera. It writes
+    one about every 0.2 s to a tmpfs file, with no extra encoding. That needs
+    a second ffmpeg output, or the recorder's own frame tap.
+  - **RTSP:** it decodes about 5 fps in hardware (VAAPI H.264 decode) to make
+    the JPEG.
+  - **Serving it:** the preview runs only while the setup page is open. The
+    page asks for it, and it stops on its own after about a minute with no
+    requests. A small PHP page serves the latest frame, and the setup page
+    reloads it. Same machine only, like the rest of the first build.
+- **Settings go through the server, never straight over the WebSocket.** The
+  WebSocket server has no login, so anyone on the Wi-Fi could otherwise change
+  the camera. The flow:
+  1. The page posts changes to a new DerbyNet action that requires the Race
+     Coordinator role.
+  2. The server passes them to the recorder as a command on a recorder-only
+     topic through `_ws_trigger_port`. That's PHP to localhost, which a Wi-Fi
+     client can't reach.
+  3. The recorder applies them, and reports back its current settings, the
+     camera list and the formats of the selected camera, through its own
+     Timer-role action. The server keeps that report (for example in RaceInfo
+     as JSON) for the page to show.
+
+  The recorder must ignore settings commands that arrive any other way, for
+  example from a browser connected to the WebSocket.
+- **Applying changes:**
+  - **Exposure, gain, white balance and mains:** set immediately with
+    `v4l2-ctl`, with no restart.
+  - **Camera, mode or RTSP address:** restart the capture. That takes about
+    2 s, including ffmpeg's startup gap. The buffer starts empty, which is
+    fine before a race.
 
 ### Server changes (small, backward compatible)
 
@@ -373,6 +461,9 @@ them. The changes:
   heat is rerun, the **newest clip** is linked to the heat, and older ones
   stay in the archive unlinked. Heats the timer reported as all zeros still
   get a clip, but it's marked as such and not linked.
+- **New setup page and its actions** (above): the page itself, a
+  coordinator-only "change recorder settings" action, a Timer-role "recorder
+  report" action, and the preview image page.
 - **New page that serves clips**, for example `video.php/<clip id>`, like
   `photo.php` does for photos. It needs HTTP Range support, because `<video>`
   uses range requests to seek and replay. Displays and the coordinator need
@@ -450,6 +541,13 @@ them. The changes:
   file.
 - The recorder is the only replay status source. Clip-mode displays stop
   polling `replay.message`, and trouble no longer drops commands.
+- The setup page is a race-day must-have.
+- The preview comes from the recorder as tmpfs JPEGs (camera JPEG passthrough
+  for USB), only while the page is open.
+- Settings changes go page → coordinator action → server → recorder, never
+  straight over the WebSocket.
+- Camera settings live in a recorder-owned file, not in the event database.
+- RTSP is tested with MediaMTX and a phone app.
 
 ## Left to the builder
 
