@@ -1,7 +1,7 @@
 # Replay recorder add-on — design
 
 Date: 2026-11-27, revised 2026-12-05 after the camera arrived and was tested
-Status: draft v3, awaiting approval (v3 adds the camera setup page and RTSP)
+Status: v3 approved by the user 2026-12-05 (v3 adds the camera setup page and RTSP)
 Related: `2026-11-27-venue-cloud-mirror-design.md` (the venue PC and the
 mirror), `2026-11-29-venue-build-and-update-design.md` (how the venue PC is
 built and updated), and a planned kiosk app for the onn streaming sticks,
