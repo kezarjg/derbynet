@@ -1,18 +1,19 @@
-# Replay recorder on the venue PC — design
+# Replay recorder add-on — design
 
-Date: 2026-11-27
-Status: draft, awaiting approval (open questions resolved 2026-11-28)
+Date: 2026-11-27, revised 2026-12-05 after the camera arrived and was tested
+Status: draft v2, awaiting approval
 Related: `2026-11-27-venue-cloud-mirror-design.md` (the venue PC and the
-mirror), and a planned kiosk app for the onn streaming sticks, which depends on
-this design.
+mirror), `2026-11-29-venue-build-and-update-design.md` (how the venue PC is
+built and updated), and a planned kiosk app for the onn streaming sticks,
+which depends on this design.
 
 ## Why
 
 Room displays are onn Google TV sticks. Today every replay display records the
-video itself: it opens its own WebRTC stream from the camera and keeps raw
+video itself. It opens its own WebRTC stream from the camera and keeps raw
 frames in a rolling buffer (`website/js/circular-frame-buffer.js`, about 37 MB
-per second at 640×480 and 30 fps). The sticks are too weak for this. Separately,
-the 30 fps Logitech C920 makes choppy slow motion.
+per second at 640×480 and 30 fps). The sticks are too weak for this. On top of
+that, the 30 fps Logitech C920 makes choppy slow motion.
 
 The camera exists for two things only:
 1. **Slow-motion replay** of each heat on the room displays.
@@ -21,205 +22,458 @@ The camera exists for two things only:
 ## Goals
 
 - After each heat, every replay display shows a smooth slow-motion replay of
-  the finish, starting within a couple of seconds of the result.
-- Recording happens on the **venue PC** (which sits at the finish line), never
-  on the displays. Displays only play finished clips.
-- Every clip is saved on the venue PC, labelled by round and heat, so the
-  archive can be shared with families after the event.
-- Works with a 120 fps USB camera (the planned hardware), the existing C920 (for
-  development), and an RTSP/IP camera (fallback, upstream issue #303).
-- **Optional and additive:** the existing browser replay (`replay.php` with
-  `camera.php`) keeps working unchanged for anyone not running the recorder.
-  This keeps the route to upstream open.
+  the finish, starting within a couple of seconds of the result. How soon is
+  "soon enough" is still to be judged in a real room. The architecture below
+  allows about 1–2 s.
+- Recording happens on **one machine at the finish line** (the venue PC in
+  our setup), never on the displays. Displays only play finished clips.
+- Every clip is saved, labelled by round and heat, so the archive can be shared
+  with families after the event.
+- **An add-on to standard DerbyNet (decided 2026-12-05).** The recorder ships
+  as its own optional package. Without it, DerbyNet behaves exactly as today,
+  including the browser replay (`replay.php` with `camera.php`). This keeps the
+  route to upstream open.
+
+## Race day and priorities (decided 2026-12-05)
+
+The next race is **2027-01-30**, about 8 weeks out. The camera's return window
+closes the next day, 2027-01-31, so problems with it have to show up well
+before then.
+
+- **Must-have for race day:** slow-motion replays on the room displays. That
+  covers:
+  - the onn playback test
+  - the recorder
+  - the add-on's WebSocket service and Apache forwarding
+  - `PLAY_CLIP`
+  - clip serving (`video.php`)
+  - clip mode in `replay.php`
+  - recorder status for the coordinator
+  - the free-space check, because it protects the disk that holds the race
+    database
+- **Target, but optional:** the archive, meaning the `ReplayClips` table and
+  linking clips to rounds and heats. The user expects it to fit in the 8
+  weeks. Build it after the must-haves work end to end. If it slips, clips are
+  still saved with their heat names and can be sorted out after the event.
+- **Later:** the RTSP/IP camera source, and a recorder on a separate machine.
 
 ## Non-goals
 
-- Clips on the Swarm mirror (decided 2026-11-28: keep them off for now). The
+- Clips on the cloud mirror (decided 2026-11-28: keep them off for now). The
   archive is shared after the event instead, for example as a shared folder
   link.
 - A live camera feed on displays between heats.
 - More than one camera at a time.
 - Editing or trimming clips by hand.
+- 1080p recording. The venue PC can't encode it live (see Hardware test).
 
 ## Anti-goals
 
 - A recorder problem delays results or holds up racing. Replay is a nice-to-have,
   and a missing replay is better than a stuck heat.
 - Displays start buffering or decoding a live stream again.
-
-## Hardware (decided)
-
-- **Camera (ordered 2026-11-28):** ELP High Speed Global Shutter USB3.0 Zoom
-  Camera, model **ELP-U3GS0234C-TIB2812**. Color 1/2.6" AR0234 global-shutter
-  sensor, UVC, with a 2.8–12mm CS-mount varifocal lens and set screws that lock
-  zoom and focus. Its listed MJPEG modes are 1280×720 at 200 fps and
-  1920×1200/1080p at 120 fps on USB 3. The listing claims the same MJPEG rates
-  on USB 2, but a reviewer reports drops, so plan on a USB 3 port.
-  - **Planned mode: 1280×720 MJPEG at 120 fps.** That's 30 fps on screen at
-    quarter speed, with more light per frame and better image quality than
-    200 fps. 200 fps stays available.
-  - The cable is 1.5 m and may be permanently attached. Placing the PC farther
-    than that from the camera needs an **active (powered) USB 3 extension**.
-  - No mount is included. It needs a 1/4" tripod clamp or arm above the finish.
-  - The return window runs until 2027-01-31, so test it before then.
-  - The C920 (30 fps) stays as a development and backup camera.
-- **Light:** a flicker-free, diffused, daylight (about 5600K), dimmable LED video
-  panel on USB-C or battery. It sits above and slightly in front of the finish,
-  angled down. Add a second panel if one side is in shadow.
-- **Venue PC:** headless Linux at the finish line, on battery, running the
-  DerbyNet server, the timer service and this recorder.
+- Installing the add-on changes how a standard install behaves for anyone who
+  doesn't turn the recorder on.
 
 ## How replay works today (from the code)
 
-- The timer reports to `action.timer-message.inc`. The server sends replay
-  commands through `inc/replay.inc` (`send_replay_message`): `RACE_STARTS`,
-  `REPLAY`, `CANCEL`, `HELLO`, with arguments `[skipback ms] [showings]
-  [rate %]`. Commands go out on the WebSocket topic `replay-commands`, or to a
-  `replay_queue` file under the home directory when WebSocket isn't available.
-- The server treats replay as one connected client: `replay_state`,
+- **Commands:** the timer reports to `action.timer-message.inc`. The server
+  sends replay commands through `inc/replay.inc` (`send_replay_message`):
+  `START`, `RACE_STARTS`, `REPLAY`, `CANCEL`, `TEST`, with arguments
+  `[skipback ms] [showings] [rate %]`. `START` is sent from `autoadvance.inc`
+  with the next heat's name (`<class>_Round<n>_Heat<nn>`).
+- **Delivery:** commands go to the WebSocket server if one is configured.
+  Otherwise they go to a `replay_queue` file under the home directory (or a
+  RaceInfo row), which `replay.php` polls 4 times a second
+  (`replay.message`). Each poll empties the queue (`drain_queue`), so without
+  WebSocket only one replay display works.
+- **The server treats replay as one connected client:** `replay_state`,
   `replay_last_contact` (10 s timeout), `replay_reported`, `replay_trouble`.
-- The branch `replay-dynamic-skipback` sets the skipback from the actual race
-  time (excluding DNFs), with configurable post-trigger recording, and adds
-  coordinator settings for duration, showings and speed. **This branch
-  conflicts with current upstream** in `action.timer-message.inc`.
-- Archive: `action.video.upload.inc` saves files into `video-directory` under
-  the uploaded filename. The `roundid` it receives is ignored, so nothing links
-  clips to heats today. It has **no permission check** (`TODO Protect against
-  unauthorized uploads`). The `upload-videos` setting turns it on.
-- The queue-file fallback has a single reader: each `replay.message` poll
-  empties the queue (`drain_queue`). Replay status is also a single slot. Only
-  the WebSocket path (`extras/websocket/ws-server.js`) delivers each command to
-  every listener.
+  The `replay.message` poll is also the heartbeat.
+- **Camera:** `camera.php` (a browser page) or the unmerged `headless-camera`
+  branch (Python, aiortc) streams live WebRTC video to each display. Setting
+  up the connection goes through the WebSocket server or a database mailbox
+  (`message.send` / `message.retrieve`).
+- **Display:** `replay.php` wraps a normal kiosk page in an iframe
+  (`#interior`, carrying the kiosk's `address`), so the coordinator still
+  assigns what that screen shows. On a replay it lays the replay full-screen
+  over the kiosk page, posts `replay-started` to the interior page, then hides
+  the replay and posts `replay-ended`.
+- **Archive:** `action.video.upload.inc` saves uploaded recordings into
+  `video-directory` under the uploaded filename. The `roundid` it receives is
+  ignored, so nothing links clips to heats. It has **no permission check**
+  (`TODO Protect against unauthorized uploads`). **Nothing serves files from
+  `video-directory` back to browsers.** It's write-only today.
+- **The WebSocket server** (`extras/websocket/ws-server.js`) is an optional
+  extra, described in its commit as "an example websocket server". No
+  installer sets it up. It's turned on by two hidden RaceInfo settings that
+  have no settings-page UI:
+  - `_websocket_url`: the full `ws://` URL that pages connect to.
+  - `_ws_trigger_port`: `port:ipaddr`, where PHP hands messages to the server
+    over raw TCP.
+
+  It groups clients by URL path, so one server can serve several DerbyNet
+  sites. It has no authentication. Today it carries only replay commands and
+  the WebRTC connection setup.
+- **Unmerged branches:**
+  - `replay-dynamic-skipback`: sets the skipback from the actual race time
+    (excluding DNFs), with configurable post-trigger recording, and adds
+    coordinator settings for duration, showings and speed. It conflicts with
+    current master in one hunk of `action.timer-message.inc`.
+  - `compressed-chunk-buffer`: lowers display memory use.
+
+## Hardware
+
+- **Camera (arrived 2026-12-05):** ELP-U3GS0234C-TIB2812. Color AR0234 global
+  shutter, UVC, 2.8–12 mm varifocal CS lens with locking set screws. USB id
+  `32e4:5234`. Stable device path
+  `/dev/v4l/by-id/usb-Global_Shutter_Camera_Global_Shutter_Camera_2605160001-video-index0`.
+  - Formats: MJPEG and YUYV. MJPEG 1280×720 up to 200 fps and 1920×1080/1200
+    up to 120 fps.
+  - **Mode: 1280×720 MJPEG at 120 fps** (measured: a true 120.0 fps).
+  - **Its MJPEG frames are 4:2:2**, which matters for hardware encoding (see
+    Hardware test).
+  - **It defaults to 50 Hz power-line frequency, and that resets whenever it's
+    unplugged.** The recorder must set 60 Hz (`power_line_frequency=2`) every
+    time it opens the camera.
+  - Return window ends 2027-01-31.
+  - The cable is 1.5 m. A longer run needs an active USB 3 extension.
+  - It needs a 1/4" tripod clamp or arm above the finish.
+- **Light:** a flicker-free, diffused, daylight (about 5600K), dimmable LED
+  video panel above and slightly in front of the finish, angled down. **It's
+  essential, not optional.** At a fixed 8 ms exposure, ordinary indoor light
+  gave a nearly black picture. A short exposure that freezes fast cars needs
+  much more light.
+- **Venue PC:** Dell Inspiron 3050, Celeron J1800 (2 cores, Bay Trail), 1.8 GB
+  RAM, Debian 13, headless at the finish line on battery. It runs DerbyNet
+  (Apache + PHP + SQLite), `derby-timer.jar`, and the mirror agent. Its Intel
+  GPU has VAAPI JPEG decode and H.264 encode (i965 driver).
+- The C920 (30 fps) stays as a development and backup camera.
+
+## Hardware test (2026-12-05, throwaway, on the venue PC)
+
+| Test | Result |
+|---|---|
+| Camera's own rate, 720p MJPEG (`v4l2-ctl --stream-mmap`) | 120.0 fps |
+| ffmpeg capture of the same | 120 fps after a ~1.4 s startup gap, no later drops |
+| MJPEG data rate | 720p: ~8 MB/s (20 s ≈ 160 MB). 1080p: ~16.7 MB/s |
+| Encode 8 s of 720p120 after the heat, libx264 ultrafast | 18 s (both cores) |
+| Same, libx264 veryfast | 33 s |
+| Same, VAAPI | 8.7 s |
+| **Live 720p120 → VAAPI H.264, continuously** | **keeps up with every frame, ~45–50% of one core** |
+| VAAPI encoder ceiling at 720p (file input) | ~147 fps |
+| Live 1080p120 → VAAPI | ~52 fps, can't keep up |
+| JPEG decode of 8 s: VAAPI vs CPU | 1.4 s vs 7.6 s |
+
+The working ffmpeg pipeline:
+
+```
+ffmpeg -hwaccel vaapi -hwaccel_output_format vaapi \
+  -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 120 -i <device> \
+  -vf scale_vaapi=format=nv12 -c:v h264_vaapi -profile:v main -b:v 12M -g 60 ...
+```
+
+Without `scale_vaapi=format=nv12`, the encoder fails with "No usable encoding
+profile found", because the decoded frames are 4:2:2.
+
+**Conclusion:** encoding after the heat can't meet the goal on this PC, even
+with the hardware encoder. Encoding continuously can. The RAM upgrade isn't
+needed (about 1.3 GB stayed free).
 
 ## Approaches considered
 
-- **A. A dedicated recorder service on the venue PC (chosen).** It's built on
-  ffmpeg or GStreamer, holds a rolling buffer, cuts an MP4 per heat, and the
-  displays play the file. It's the reliable, low-overhead way to capture 120 fps.
+**Where recording happens:**
+- **A. A dedicated recorder service at the finish line (chosen 2026-11-28).**
+  It's built on ffmpeg, holds a rolling buffer, cuts an MP4 per heat, and the
+  displays play the file.
 - **B. Run the browser recorder on the venue PC** (a hidden browser on
-  `replay.php`). It reuses more code, but browser capture at 120 fps is fragile
-  and gives little control over frame rate and exposure. Rejected.
+  `replay.php`). Rejected: browser capture at 120 fps is fragile and gives
+  little control over frame rate and exposure.
 - **C. Keep recording on the displays** with the compressed chunk buffer.
   Rejected, because the sticks are the bottleneck.
 
+**How the recorder buffers (settled by the hardware test, 2026-12-05):**
+- **Encode continuously (chosen).** The hardware encoder turns the live feed
+  into H.264 all the time. A clip is a stream copy of the last few seconds,
+  ready within about 1 s of the cut.
+- **Buffer raw MJPEG and encode after the heat (the v1 design).** Rejected:
+  8.7–18 s per 8 s clip on this PC.
+
+**How commands reach the recorder and all displays (decided 2026-12-05):**
+- **The add-on brings the WebSocket server (chosen).** The server already
+  prefers WebSocket, so this is the smallest server change, and upstream
+  already treats WebSocket as an optional extra.
+- **Make the queue-file fallback deliver to every listener.** It would also
+  fix multiple browser replay displays for everyone. Not chosen for now. It
+  would be a bigger server change, and it may be worth offering upstream
+  separately.
+
 ## Design
 
-### Recorder service (venue PC)
+### Packaging: the add-on
 
-A systemd service in `extras/` (for example `extras/replay-recorder/`). For this
-setup it replaces the headless camera from the unmerged `headless-camera`
-branch. A control script in the style of that branch's `camera-ctl` manages
-it.
+A separate package (for example `derbynet-replay-recorder`) next to
+`derbynet-server`, from the fork's `extras/replay-recorder/`. It installs:
 
-- **Source:** configurable. Either a V4L2 device (`/dev/video0`) or an RTSP URL.
-  For USB, it asks the camera for its best MJPEG mode (resolution and frame rate
-  set in config) and locks the exposure at 1/120 s or shorter. Automatic
-  exposure is off, to stay in step with mains flicker and keep cars sharp.
-- **Rolling buffer:** it keeps the last ~20 s of video in compressed form (the
-  camera's own MJPEG frames, or the RTSP stream's encoded packets) with
-  timestamps. Nothing is decoded until a clip is cut.
-- **On `RACE_STARTS`:** it notes the start time and keeps recording.
-- **On `REPLAY [skipback] [showings] [rate]`:** it waits for the post-trigger
-  window, then cuts from `now - skipback` to the end. It encodes a **normal-speed
-  H.264 MP4** (baseline or main profile, which the sticks decode in hardware)
-  that keeps the full frame rate, and saves it to `video-directory` named by
-  round and heat.
-- **Clip announcement:** it tells the server about the new clip (round, heat,
-  file, frame rate). The server then sends displays a new command (below).
+- **The recorder service:** systemd, with its own system user in the `video`
+  and `render` groups.
+- **The WebSocket service:** `extras/websocket/ws-server.js` under Debian's
+  `nodejs` and `node-ws`, listening only on localhost (8010 for browsers via
+  Apache, 8020 for PHP).
+- **An Apache snippet** that forwards a WebSocket path (for example
+  `/derbynet/ws`) to port 8010, so pages loaded over http or https can reach
+  it. It enables `mod_proxy` and `mod_proxy_wstunnel`, which aren't enabled
+  on the venue PC today.
+- **A control script** in the style of the `headless-camera` branch's
+  `camera-ctl`: start, stop, status, a test clip, and camera settings.
+- **A config file** (for example `/etc/derbynet-replay.conf`):
+  - server URL
+  - Timer role credentials, as `/etc/derbynet.conf` holds them for
+    `derby-timer.jar`
+  - device path
+  - mode
+  - exposure
+  - buffer length
+  - post-trigger time
+
+Both services run at lower CPU and IO priority than Apache and the timer.
+**Same machine first (Claude's call, 2026-12-05):** the first build supports
+the recorder only on the DerbyNet server machine, which is our setup. That lets
+it write clips straight into `video-directory` and write its settings straight
+into the event database, as the mirror agent does. A separate recorder machine
+isn't ruled out, but it would need two more pieces that aren't in this build:
+- an HTTP upload for clips (~12 MB each, so PHP upload limits matter)
+- a server action for the settings below, which must not let a Timer login
+  choose the host and port PHP connects to
+
+**Turning it on:** when the recorder starts, and each time it notices the
+active event database change, it writes `_websocket_url` and `_ws_trigger_port`
+directly into that event's RaceInfo, the same way the mirror agent writes
+`mirror-public-url`. It finds the active database through
+`local/config-database.inc`, as `derbynet-snapshot` does. Switching to a new event database therefore
+needs no setup step. Removing the add-on, or turning off the recorder with
+`--disable`, clears them, so `replay.php` goes back to polling. While they're
+set, the WebSocket service also speeds up browser replay displays, which
+already know how to use it.
+
+**Same-origin WebSocket URL (small server and ws-server change):** today
+`_websocket_url` must be a full `ws://host:port/...` URL. Displays may reach the
+server by IP or by name, over http or https, so one fixed URL doesn't fit all of
+them. The changes:
+- If `_websocket_url` is a path (it starts with `/`), `message-poller.js` builds
+  the URL from the page's own location (http→ws, https→wss, same host). Full
+  URLs keep working as today.
+- `ws-server.js` routes PHP's messages with `new URL(json.url).pathname`, which
+  throws an error for a bare path in Node. It must accept a path as well, for
+  example by resolving it against a dummy base.
+- Browsers register under the path they connect with. Apache must forward the
+  WebSocket path unchanged (`ProxyPass /derbynet/ws ws://127.0.0.1:8010/derbynet/ws`),
+  so it matches the path PHP sends.
+
+### Recorder service
+
+- **Capture and encode:** one long-running ffmpeg process does the live
+  pipeline from the hardware test: V4L2 MJPEG 1280×720 at 120 fps → VAAPI
+  decode → `scale_vaapi=format=nv12` → `h264_vaapi`, Main profile, about
+  12 Mbit/s. It uses a keyframe every 30 frames (0.25 s), so a cut never
+  starts more than 0.25 s early.
+- **Camera settings at every start:**
+  - 60 Hz power-line frequency.
+  - Manual exposure at a configured value. Aim for 1–2 ms with the LED panel;
+    never longer than 1/120 s (`exposure_time_absolute` is in 100 µs units).
+  - Fixed gain and white balance from config, so the picture doesn't drift
+    between heats.
+
+  The control script can preview a still frame, to help set exposure and
+  focus.
+- **Rolling buffer (Claude's call):** ffmpeg's segment muxer writes 1 s
+  MPEG-TS segments into tmpfs (`/dev/shm` or a private tmpfs), with the start
+  time of each segment recorded against the recorder's clock. It keeps about
+  20–30 segments and deletes older ones. That's about 1.5 MB/s at 12 Mbit/s,
+  so 30 MB for 20 s. Nothing is decoded again to make a clip.
+- **On `START <name>`:** remember the heat name for labelling.
+- **On `RACE_STARTS`:** note the time. This is the gate opening, and it's the
+  preferred anchor for the cut.
+- **On `REPLAY [skipback] [showings] [rate]`:**
+  1. Wait for the post-trigger window. That's the coordinator setting
+     `replay-record-after` from the skipback branch (RaceInfo, default 1000 ms).
+     The config file's value is only a default for when the setting is missing.
+  2. Choose the window, then pick the segments covering it:
+     - If a `RACE_STARTS` came for this heat: from the gate opening minus a
+       short pre-roll (about 0.5 s) to the end.
+     - Otherwise: from `REPLAY` receipt minus skipback to the end.
+
+     The gate anchor matters because `FINISHED` can arrive late (for example a
+     DNF lane waiting out the timer's timeout), and the skipback branch's
+     "entire race" skipback is measured from `REPLAY`. A late `REPLAY` would
+     otherwise push the start of the race out of the clip.
+  3. Cap the clip at the buffer length.
+  4. Join the segments with a stream copy (concat), trimmed at the first
+     keyframe at or before the start.
+  5. Write a normal-speed MP4 with `+faststart` to `video-directory`. It's
+     ready about 1 s after the cut.
+
+  All times are on the recorder's own clock, measured from when each command
+  arrives, so nothing has to sync clocks.
+  - **The timer:** last year's timer was "The Champ" (eTekGadget SmartLine). Its
+    DerbyNet profile polls the start switch (`rs`) and reports `GATE_OPEN`,
+    which reaches the recorder as `RACE_STARTS`, when the start switch is wired
+    up.
+- **Clip announcement:** it posts the new clip to the server (heat name, file,
+  frame rate, duration, the `REPLAY` it answers). The server then sends
+  `PLAY_CLIP` to the displays.
+- **`CANCEL`:** drop any pending cut.
 - **Status:** it plays the role of the "connected replay client". It sends the
   heartbeat and status (`replay_last_contact`, `replay_reported`,
   `replay_trouble`), so the coordinator sees whether replay is healthy.
-- **RTSP delay:** a per-source `latency_ms` setting shifts the cut window to
-  make up for an IP camera's stream delay. It's 0 for USB.
-- **Failure:** if the camera disappears or a cut fails, the recorder reports
-  trouble and skips that replay. It never blocks the timer or the server.
+  - **The recorder is the only replay status source (Claude's call).** In clip
+    mode `replay.php` doesn't call `replay.message`. Today every display does,
+    every 5 s even with WebSocket, and each call overwrites the status, which
+    would hide recorder trouble.
+  - **Display health** is already visible on the kiosk dashboard, because the
+    interior kiosk page reports in as usual.
+  - **Trouble must not stop the recorder's commands.** Today a `TROUBLE` state
+    makes `send_replay_message` drop commands. With the recorder, trouble is
+    shown to the coordinator, but commands keep flowing over WebSocket so the
+    recorder can recover by itself. Nothing sets `TROUBLE` today, so this
+    defines it fresh.
+  Trouble covers:
+  - camera missing
+  - ffmpeg restarting
+  - frame rate below about 110 fps
+  - a failed cut
+- **Failure:** if the camera disappears or ffmpeg dies, the recorder restarts
+  it (with backoff), reports trouble, and skips any replay it can't cut. It
+  never blocks the timer or the server.
+- **RTSP/IP camera (fallback, upstream issue #303):** the same buffer works
+  on an RTSP source by copying its H.264 stream instead of encoding. A
+  per-source `latency_ms` shifts the cut window to make up for the stream
+  delay. It's 0 for USB. It's lower priority than USB, and can come in a
+  later pass.
+- **C920 (development):** the same pipeline at 1280×720, 30 fps, MJPEG.
 
 ### Server changes (small, backward compatible)
 
-- **The venue PC runs DerbyNet's WebSocket server** (`extras/websocket/ws-server.js`,
-  with `_websocket_url` set), so the recorder and every display all receive
-  each command. The queue-file fallback isn't used with the recorder.
-- **One replay mode per event:** with the recorder running, it's the only
-  replay status source. Browser recording (`replay.php` with its own buffer) is
-  for events without the recorder. The two don't run at the same time.
-- **Clip labelling:** the server records which round and heat just finished
-  when it sends `REPLAY`, and the recorder's announcement is matched to it.
-  Clips are stored in a new table (clip → round, heat, file, time). Every clip
-  is kept. If a heat is rerun, the **newest clip** is the one linked to the
-  heat, and older ones stay in the archive unlinked. Heats the timer reported
-  as all zeros still get a clip, but it's marked as such and not linked.
+- **New action, clip announcement**, requiring the Timer role (the recorder
+  logs in like `derby-timer.jar`). It records the clip and sends
+  `PLAY_CLIP <url> <showings> <rate>` with `send_replay_message`.
+  `video.upload` is left as it is, so browser replay uploads keep working.
+- **New table, `ReplayClips`:**
+  - clip id
+  - round id
+  - heat
+  - file name
+  - time
+  - frame rate
+  - duration
+  - linked flag
 
-- A new replay command, e.g. `PLAY_CLIP <url> <showings> <rate>`, sent after
-  the recorder announces a clip.
-- When no recorder is running, the server behaves exactly as today. Browser
-  replay displays ignore `PLAY_CLIP`, and clip-playing displays ignore `REPLAY`
-  (they don't record).
-- **A new clip-announcement action** that requires the Timer role's
-  permission (the recorder logs in like the timer does). `video.upload` is left
-  as it is, so browser replay uploads keep working.
-- **Base branch:** `master` plus the `replay-dynamic-skipback` work rebased onto
-  it (the only conflict is one hunk in `action.timer-message.inc`). The recorder
-  uses its skipback and coordinator settings. The unmerged `headless-camera` and
-  `compressed-chunk-buffer` branches aren't prerequisites. The recorder copies
-  `camera-ctl`'s conventions for its own control script.
+  The server records which round and heat just finished when it sends
+  `REPLAY`, and the announcement is matched to it. Every clip is kept. If a
+  heat is rerun, the **newest clip** is linked to the heat, and older ones
+  stay in the archive unlinked. Heats the timer reported as all zeros still
+  get a clip, but it's marked as such and not linked.
+- **New page that serves clips**, for example `video.php/<clip id>`, like
+  `photo.php` does for photos. It needs HTTP Range support, because `<video>`
+  uses range requests to seek and replay. Displays and the coordinator need
+  to read clips, so it needs no special role.
+- **`_websocket_url` as a path** (above).
+- **Replay status from the recorder:** the existing `replay_*` RaceInfo keys,
+  updated by the recorder's heartbeat. There's one replay status source per
+  event: with the recorder running, browser recording displays shouldn't run.
+- **Base branch:** `master` plus the `replay-dynamic-skipback` work rebased
+  onto it (one conflicting hunk in `action.timer-message.inc`). The recorder
+  uses its skipback and coordinator settings. `headless-camera` and
+  `compressed-chunk-buffer` aren't prerequisites.
+- When no recorder is running, the server behaves exactly as today.
 
-### Displays (decided: keep today's replay.php behaviour)
+### Displays (decided: keep today's `replay.php` behaviour)
 
-Today `replay.php` wraps a normal kiosk page in an iframe (`#interior`, carrying
-the kiosk's `address`), so the coordinator still assigns what that screen shows.
-On a replay it lays the replay full-screen over the kiosk page, posts
-`replay-started` to the interior page, then hides the replay and posts
-`replay-ended`. **This stays exactly as it is.** Only the recording is
-replaced:
-
-- In clip mode, `replay.php` neither opens a camera stream nor keeps a frame
-  buffer. On `PLAY_CLIP` it shows a full-window `<video>` over the interior
-  kiosk page, plays the MP4 `showings` times at `playbackRate` = the configured
-  rate, then hides it. The same `replay-started` / `replay-ended` messages go
-  to the interior page.
+- `replay.php` gets a clip mode. In it, it opens no camera stream and keeps no
+  frame buffer. On `PLAY_CLIP` it shows a full-window `<video>` over the
+  interior kiosk page and plays the MP4 `showings` times at `playbackRate` =
+  the configured rate. Then it hides the video. The same `replay-started` /
+  `replay-ended` messages go to the interior page.
+- Clip mode is chosen when the recorder is the replay source. For example,
+  the recorder's connection sets a RaceInfo flag that `replay.php` reads, or a
+  URL parameter. **Left to the builder.**
+- Browser replay displays ignore `PLAY_CLIP`. Clip-mode displays ignore
+  `REPLAY` (they don't record).
 - Displays that should show replays open `replay.php` (with their kiosk
   `address`) instead of `kiosk.php`. Others use `kiosk.php` as usual.
-- Slow motion is done at playback, so one file serves every display and the
-  archive.
+- Slow motion is applied at playback, so one file serves every display and the
+  archive. Quarter speed (`rate` 25) shows 30 frames per second on screen.
 - The planned onn kiosk app opens `replay.php` like a browser would. Native
   clip playback is the app's own design decision.
-- Because 120 fps footage is slowed at playback, quarter speed shows about 30
-  frames per second on screen. That's smooth.
 
 ### Archive
 
-- Clips stay in `video-directory` on the venue PC, labelled by round and heat
-  (and recorded in the clip table). They're a few MB each, a few hundred MB for
-  a whole race.
+- Clips stay in `video-directory`, labelled by round and heat (and recorded in
+  `ReplayClips`). At 12 Mbit/s an 8 s clip is about 12 MB, so a whole race
+  is well under 1 GB per hundred heats. Even a few hundred clips with reruns
+  is about 3–4 GB. The venue PC has about 20 GB
+  free. **The recorder checks free space** and reports trouble below a
+  threshold, rather than filling the disk that holds the race database.
 - After the event, the archive is shared with families outside DerbyNet (for
   example as a shared folder link). Putting clips on the mirror is deferred. If
   that's done later, it needs a privacy decision (a family code, or public).
+
+## Known limitations
+
+- **The WebSocket server has no authentication.** Anything on the `DerbyNet`
+  Wi-Fi could send replay commands, for example making displays play a clip
+  early or show the wrong one. It can't change results. The Wi-Fi password
+  covers this for now.
+- **ffmpeg takes ~1.4 s to start capturing.** That only matters when the
+  recorder (re)starts, not per heat.
+- **720p only on this PC.** 1080p needs faster hardware.
 
 ## Calls made by Claude (not discussed with the user)
 
 - Slow motion is applied at playback (`playbackRate`), not baked into the file.
   One normal-speed clip serves the room and the archive.
-- The buffer holds compressed frames, with no decoding until a clip is cut.
-  This keeps the venue PC's load low at 120 fps.
 - A new `PLAY_CLIP` command rather than changing `REPLAY`, so existing browser
   replay is untouched.
+- The buffer is 1 s MPEG-TS segments in tmpfs, and clips are cut by stream
+  copy.
+- A keyframe every 0.25 s and about 12 Mbit/s. These are starting values, to
+  tune against picture quality and clip size.
+- The recorder writes `_websocket_url` and `_ws_trigger_port` itself, and
+  `_websocket_url` becomes a same-origin path.
+- Apache forwards the WebSocket path, so no extra port is exposed.
+- A new `video.php` for serving clips, with HTTP Range support.
+- A free-space check on the clip directory.
+- The first build is same-machine only, and writes settings straight into the
+  database.
+- Cuts are anchored on `RACE_STARTS` when it arrives, and `REPLAY` receipt is
+  the fallback. The coordinator's `replay-record-after` wins over the config
+  file.
+- The recorder is the only replay status source. Clip-mode displays stop
+  polling `replay.message`, and trouble no longer drops commands.
 
 ## Left to the builder
 
-- ffmpeg or GStreamer, and the language of the service (Python fits the
-  existing headless-camera tooling).
-- How the recorder receives replay commands (the WebSocket topic or the queue
-  file) and how it announces clips (a new action, or reusing `video.upload`).
-- Clip naming and the exact page/mode for clip-playing displays.
-- How to set exposure and frame rate on the chosen camera (`v4l2-ctl`).
+- The recorder's language. Python fits the `headless-camera` tooling and
+  systemd well.
+- How the recorder receives commands: a WebSocket client on the
+  `replay-commands` topic is the natural fit.
+- The exact clip-announcement action name and payload, and the clip naming
+  scheme.
+- How `replay.php` decides it's in clip mode.
+- Packaging details: one package with two services that can each be turned
+  on, or two packages.
 
-## Open questions to verify with hardware
+## Still to verify with hardware
 
-- Run `v4l2-ctl --list-formats-ext` against the ELP camera on arrival (due
-  2026-12-01) to see its real modes.
-- Whether the ELP camera really delivers 120 fps MJPEG at 720p on the venue
-  PC under the planned light. To check with a quick throwaway test before
-  relying on it.
-- Whether onn sticks play 120 fps H.264 clips smoothly at reduced
-  `playbackRate`. If not, the recorder can also produce a pre-slowed 30 fps
-  version.
+- **First, before building clip mode:** whether onn sticks play 120 fps H.264
+  Main clips smoothly at a reduced `playbackRate`. A clip from the camera test
+  can be played on a stick in a plain `<video>` page. If they can't, the
+  fallback is a pre-slowed 30 fps copy, which means a second encode on the
+  J1800. That would compete with the live encode and delay clips by roughly as
+  long as the clip, so it changes the design. The plan should start with this
+  test.
+- Exposure and light: the shortest exposure that gives a usable picture under
+  the LED panel at the finish line, and whether cars look sharp at that
+  exposure.
+- Load during a real race: recorder + Apache + timer + mirror agent together
+  on the J1800, while displays fetch clips.
