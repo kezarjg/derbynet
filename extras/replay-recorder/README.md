@@ -67,7 +67,7 @@ Run it with `sudo`.
 | Command | What it does |
 |---|---|
 | `status` | systemd state of both units and the recorder's last report (`derbynet-replay --status`). Exits non-zero unless both are active and a report exists. |
-| `enable` | Checks the config, writes the RaceInfo keys `_websocket_url`, `_ws_trigger_port` and `replay-clip-mode`, then `systemctl enable --now` for both units. |
+| `enable` | Checks the config, runs `systemctl enable --now` for both units, confirms they are active, and only then writes the RaceInfo keys `_websocket_url`, `_ws_trigger_port` and `replay-clip-mode`. If a unit isn't running or the keys can't be written, it clears the keys and exits non-zero. |
 | `disable` | Stops and disables both units, then deletes those three RaceInfo keys. |
 | `still FILE` | Saves one camera frame as a JPEG. The camera can only be opened by one process and the recorder holds it, so this takes a frame from the end of the newest complete segment in the recorder's buffer (`/dev/shm/derbynet-replay/segments`); if there are none, it copies the setup page's `preview.jpg`. It fails if the recorder isn't running. |
 | `test` | Logs in as the Timer role and posts `replay.recorder-settings` with `command=test`, as the camera setup page's "Test replay" button does. |
@@ -77,8 +77,9 @@ on the camera setup page (`replay-setup.php`).
 
 ## Build and publish
 
-`ant -f installer/debian/build.xml dist.debian` builds `derbynet-replay_*.deb`
-next to the other packages. The `venue-server-deb` workflow publishes it as
+`ant -Dsoffice=/usr/bin/soffice -Drelease-series=venue dist.debian`, run at the
+repository root, builds `derbynet-replay_*.deb` next to the other packages (in
+the directory above the checkout). `-Drelease-series` must not contain a `/`. The `venue-server-deb` workflow publishes it as
 `derbynet-replay-venue.deb` and `.sha256` in the same release as the server
 package, and `derby-update` installs it from there.
 

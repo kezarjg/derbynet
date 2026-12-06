@@ -74,7 +74,23 @@ installed_version() {
 replay_installed_version() {
   local s
   s="$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' derbynet-replay 2>/dev/null)" || return 0
-  case "$s" in ii*) echo "${s#*|}" ;; esac
+  case "$s" in
+    ii*) echo "${s#*|}" ;;
+    # unpacked / half-configured / failed configure: still installed, so the
+    # next update retries it
+    ?[UFHWt]*) echo "${s#*|}" ;;
+  esac
+}
+
+# replay_state: "installed", "needs repair" (installed but not configured), or
+# empty if it isn't installed at all.
+replay_state() {
+  local s
+  s="$(dpkg-query -W -f='${db:Status-Abbrev}' derbynet-replay 2>/dev/null)" || return 0
+  case "$s" in
+    ii*) echo installed ;;
+    ?[UFHWt]*) echo "needs repair" ;;
+  esac
 }
 
 # racing_now: true (0) only while the timer reports a staged (3) or running (4)
@@ -322,7 +338,7 @@ update_replay() {
     return 1
   fi
   new="$(deb_version "$deb")"
-  if [ "$new" = "$cur" ]; then
+  if [ "$new" = "$cur" ] && [ "$(replay_state)" = installed ]; then
     echo "replay already at $new"
     rm -rf "$tmp"
     return 0
@@ -421,6 +437,9 @@ cmd_status() {
   replay="$(replay_installed_version)"
   if [ -n "$replay" ]; then
     echo "replay: $replay"
+    if [ "$(replay_state)" = "needs repair" ]; then
+      echo "replay: installed but not configured (a previous install failed); the next derby-update retries it"
+    fi
   fi
   echo "recent backups:"
   # shellcheck disable=SC2012  # names are our own timestamped files

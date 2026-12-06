@@ -90,11 +90,20 @@ if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi'
 
 # Installed-package and apt stubs backed by files in the test dir: "installed"
 # is the derbynet-server version, "replay-installed" the derbynet-replay one
-# (absent file = not installed).
+# (absent file = not installed); "replay-abbrev" overrides its dpkg status
+# abbreviation (default "ii ").
 stub_dpkg_and_apt() {
-  stub dpkg-query 'f="$BATS_TEST_TMPDIR/installed"; pre=""
-case "$*" in *derbynet-replay*) f="$BATS_TEST_TMPDIR/replay-installed"; pre="ii |";; esac
-[ -f "$f" ] || exit 1
-printf "%s%s" "$pre" "$(cat "$f")"'
+  stub dpkg-query 'case "$*" in
+  *derbynet-replay*)
+    [ -f "$BATS_TEST_TMPDIR/replay-installed" ] || exit 1
+    ab="$(cat "$BATS_TEST_TMPDIR/replay-abbrev" 2>/dev/null || echo "ii ")"
+    case "$*" in
+      *Version*) printf "%s|%s" "$ab" "$(cat "$BATS_TEST_TMPDIR/replay-installed")";;
+      *) printf "%s" "$ab";;
+    esac;;
+  *)
+    [ -f "$BATS_TEST_TMPDIR/installed" ] || exit 1
+    cat "$BATS_TEST_TMPDIR/installed";;
+esac'
   stub apt-get 'echo "$*" >> "$BATS_TEST_TMPDIR/apt.log"'
 }

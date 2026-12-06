@@ -104,3 +104,37 @@ replay_installed() { echo -n "$1" > "$BATS_TEST_TMPDIR/replay-installed"; }
   run cmd_status
   [[ "$output" == *"replay: 11.0-1866+kezar.ab12cd3"* ]]
 }
+
+@test "a replay package left unconfigured (iF) is retried even at the current version" {
+  installed 11.0-1867+kezar.cd34ef5
+  replay_installed 11.0-1867+kezar.cd34ef5
+  printf 'iF ' > "$BATS_TEST_TMPDIR/replay-abbrev"
+  publish_fixture 11.0-1867+kezar.cd34ef5
+  publish_replay_fixture 11.0-1867+kezar.cd34ef5
+  stub_curl_venue
+  run cmd_update latest
+  [ "$status" -eq 0 ]
+  grep -q "derbynet-replay_11.0-1867+kezar.cd34ef5_all.deb" "$BATS_TEST_TMPDIR/apt.log"
+}
+
+@test "every installed-but-unconfigured state counts as installed; removed does not" {
+  replay_installed 1.0
+  for ab in "iF " "iU " "iH " "iW " "it " "hU "; do
+    printf '%s' "$ab" > "$BATS_TEST_TMPDIR/replay-abbrev"
+    [ "$(replay_installed_version)" = 1.0 ]
+    [ "$(replay_state)" = "needs repair" ]
+  done
+  printf 'rc ' > "$BATS_TEST_TMPDIR/replay-abbrev"
+  [ -z "$(replay_installed_version)" ]
+  [ -z "$(replay_state)" ]
+}
+
+@test "cmd_status reports a replay package that needs repair" {
+  installed 11.0-1866+kezar.ab12cd3
+  replay_installed 11.0-1866+kezar.ab12cd3
+  printf 'iF ' > "$BATS_TEST_TMPDIR/replay-abbrev"
+  stub_curl_venue
+  run cmd_status
+  [[ "$output" == *"replay: 11.0-1866+kezar.ab12cd3"* ]]
+  [[ "$output" == *"not configured"* ]]
+}

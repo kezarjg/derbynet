@@ -86,17 +86,37 @@ cmd_status() {
   return "$rc"
 }
 
+# clear_keys: delete the three RaceInfo keys; returns 1 if any could not be.
+clear_keys() {
+  local k rc=0
+  for k in _websocket_url _ws_trigger_port replay-clip-mode; do
+    raceinfo delete "$k" || { echo "derbynet-replay-ctl: could not clear RaceInfo key $k" >&2; rc=1; }
+  done
+  return "$rc"
+}
+
+# cmd_enable: start the units first and only then write the RaceInfo keys, so
+# a recorder that doesn't start never leaves the displays in clip mode.
 cmd_enable() {
   need_config
-  local u
-  # The recorder writes the keys itself once it is running; setting them now
-  # means the replay page works as soon as the units are up.
-  raceinfo set _websocket_url "$cfg_ws_path" || die "could not write RaceInfo (is DerbyNet set up?)"
-  raceinfo set _ws_trigger_port "$cfg_ws_trigger" || die "could not write RaceInfo"
-  raceinfo set replay-clip-mode 1 || die "could not write RaceInfo"
+  local u failed=""
   for u in "${UNITS[@]}"; do
-    systemctl enable --now "$u" || die "could not start $u"
+    systemctl enable --now "$u" || failed="$failed $u"
   done
+  sleep "${DERBYNET_REPLAY_SETTLE:-2}"
+  for u in "${UNITS[@]}"; do
+    systemctl is-active --quiet "$u" || failed="$failed $u"
+  done
+  if [ -n "$failed" ]; then
+    clear_keys || true
+    die "not running:$failed (see: journalctl -u derbynet-replay -u derbynet-replay-ws); RaceInfo keys left cleared"
+  fi
+  if ! { raceinfo set _websocket_url "$cfg_ws_path" &&
+         raceinfo set _ws_trigger_port "$cfg_ws_trigger" &&
+         raceinfo set replay-clip-mode 1; }; then
+    clear_keys || true
+    die "could not write RaceInfo (is DerbyNet set up?); the units are running but replay is not switched on"
+  fi
   echo "replay recorder enabled"
 }
 
@@ -108,10 +128,7 @@ cmd_disable() {
   # With the units stopped nothing rewrites the keys.  With no config the
   # defaults (the standard website directory) are used.
   load_config
-  local k
-  for k in _websocket_url _ws_trigger_port replay-clip-mode; do
-    raceinfo delete "$k" || { echo "derbynet-replay-ctl: could not clear RaceInfo key $k" >&2; rc=1; }
-  done
+  clear_keys || rc=1
   [ "$rc" = 0 ] && echo "replay recorder disabled"
   return "$rc"
 }
@@ -149,7 +166,7 @@ cmd_test() {
   need_config
   local jar body
   jar="$(mktemp)"
-  trap 'rm -f "$jar"' RETURN
+  trap 'rm -f "$jar"' EXIT
   # the password goes through curl's config on stdin, not the command line
   local pw="${cfg_timer_password//\\/\\\\}"
   pw="${pw//\"/\\\"}"

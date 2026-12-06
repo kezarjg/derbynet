@@ -133,3 +133,52 @@ includes() { grep -c 'derbynet/replay-websocket.snippet' "$SITE" || true; }
   [ "$status" -eq 0 ]
   [ "$(includes)" = 0 ]
 }
+
+# The server package's scripts do too much to run whole under bats (PHP ini,
+# service restarts), so the nginx steps are cut out of the real scripts by
+# their section markers and run against the fake root.
+server_nginx_steps() {
+  local d="$BATS_TEST_DIRNAME/../../../installer/debian/server"
+  {
+    sed -n '/^######## Undo edit to default nginx site/,/^sed -i/p' "$d/prerm"
+    sed -n '/^######### Add derbynet location clause/,/^######## Enable SSL/p' "$d/postinst" | sed '$d'
+  } | sed "s#/etc/nginx#$DERBYNET_REPLAY_ROOT/etc/nginx#g" > "$BATS_TEST_TMPDIR/server-steps.sh"
+}
+
+@test "a server upgrade (prerm, then postinst) restores its include and keeps ours" {
+  sh "$POSTINST" configure
+  # the server include was there before ours (setup fixture); both present now
+  [ "$(grep -c 'include derbynet/location.snippet;' "$SITE")" = 1 ]
+  [ "$(includes)" = 1 ]
+  server_nginx_steps
+  run sh "$BATS_TEST_TMPDIR/server-steps.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'include derbynet/location.snippet;' "$SITE")" = 1 ]
+  [ "$(includes)" = 1 ]
+  grep -n 'derbynet/' "$SITE" | cut -d: -f2- | tr -d '\t' | grep -q 'include derbynet/location.snippet'
+  # and a replay configure afterwards (the derby-update order) stays quiet
+  run sh "$POSTINST" configure
+  [[ "$output" != *WARNING* ]]
+}
+
+@test "the server postinst step re-adds its include when only ours is present" {
+  sh "$POSTINST" configure
+  sed -i '/include derbynet\/location.snippet;/d' "$SITE"
+  [ "$(includes)" = 1 ]
+  server_nginx_steps
+  # only the postinst half
+  sed -n '/^######### Add derbynet location clause/,$p' "$BATS_TEST_TMPDIR/server-steps.sh" > "$BATS_TEST_TMPDIR/post.sh"
+  run sh "$BATS_TEST_TMPDIR/post.sh"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c 'include derbynet/location.snippet;' "$SITE")" = 1 ]
+  [ "$(includes)" = 1 ]
+}
+
+@test "replay postinst warns when the server include is missing" {
+  sed -i '/include derbynet\/location.snippet;/d' "$SITE"
+  run sh "$POSTINST" configure
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"WARNING"* ]]
+  [[ "$output" == *"derby-update"* ]]
+  [ "$(includes)" = 1 ]
+}

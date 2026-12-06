@@ -11,6 +11,7 @@ setup() {
   export DERBYNET_REPLAY_CONF="$BATS_TEST_TMPDIR/derbynet-replay.conf"
   export CALLS="$BATS_TEST_TMPDIR/calls.log"
   : > "$CALLS"
+  export DERBYNET_REPLAY_SETTLE=0
   SHM="$BATS_TEST_TMPDIR/shm"
   mkdir -p "$SHM/segments"
   stub systemctl 'echo "systemctl $*" >> "$CALLS"
@@ -159,4 +160,43 @@ echo "{\"outcome\":{\"summary\":\"success\"}}"'
   run "$CTL" frobnicate
   [ "$status" -eq 2 ]
   [[ "$output" == *"Usage:"* ]]
+}
+
+@test "enable starts the units before it writes any RaceInfo key" {
+  good_conf
+  run "$CTL" enable
+  [ "$status" -eq 0 ]
+  [ "$(grep -n 'systemctl enable --now derbynet-replay.service' "$CALLS" | cut -d: -f1)" -lt \
+    "$(grep -n 'raceinfo.php set' "$CALLS" | head -1 | cut -d: -f1)" ]
+}
+
+@test "enable writes no keys, clears them and fails when a unit won't start" {
+  good_conf
+  stub systemctl 'echo "systemctl $*" >> "$CALLS"
+case "$1" in is-active) [ "$2" = --quiet ] && [ "$3" = derbynet-replay.service ] && exit 3; echo active;; esac
+exit 0'
+  run "$CTL" enable
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not running: derbynet-replay.service"* ]]
+  ! grep -q 'raceinfo.php set' "$CALLS"
+  for k in _websocket_url _ws_trigger_port replay-clip-mode; do
+    grep -q "raceinfo.php delete $k " "$CALLS"
+  done
+}
+
+@test "enable clears the keys again when writing them fails part-way" {
+  good_conf
+  stub php 'echo "php $*" >> "$CALLS"; [ "$2" = "set" ] && [ "$3" = replay-clip-mode ] && exit 2; exit 0'
+  run "$CTL" enable
+  [ "$status" -ne 0 ]
+  grep -q "raceinfo.php delete replay-clip-mode" "$CALLS"
+}
+
+@test "test removes its cookie jar even when it dies" {
+  good_conf
+  stub mktemp 'echo "$BATS_TEST_TMPDIR/jar"; : > "$BATS_TEST_TMPDIR/jar"'
+  stub curl 'echo "{\"outcome\":{\"summary\":\"failure\"}}"'
+  run "$CTL" test
+  [ "$status" -ne 0 ]
+  [ ! -e "$BATS_TEST_TMPDIR/jar" ]
 }

@@ -68,7 +68,9 @@ sed -i -e"s#/var/run/php5-fpm.sock#$SOCKET#" /etc/nginx/derbynet/location.snippe
 
 ######### Add derbynet location clause if not already there
 
-grep derbynet /etc/nginx/sites-available/default >/dev/null 2>&1 || \
+# (Check for the server's own include: other packages, such as derbynet-replay,
+# add lines that mention derbynet too.)
+grep 'include derbynet/location.snippet' /etc/nginx/sites-available/default >/dev/null 2>&1 || \
 sed -i -e '/^[ \t]*location \/ {/ i\
 \tinclude derbynet/location.snippet; \
 

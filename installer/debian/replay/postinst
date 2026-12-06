@@ -24,6 +24,12 @@ add_include() {
         echo "before 'location / {' in your nginx site by hand." >&2
         return 0
     fi
+    # The server package's include is what routes /derbynet to PHP.  It is not
+    # ours to restore, but say so loudly if it is gone.
+    if ! grep -q 'include derbynet/location.snippet' "$SITE"; then
+        echo "derbynet-replay: WARNING: $SITE has no 'include derbynet/location.snippet;' line," >&2
+        echo "so /derbynet is not routed to PHP.  Reinstall derbynet-server (sudo derby-update)." >&2
+    fi
     if grep -qF "$MARK" "$SITE"; then
         return 0
     fi
@@ -47,7 +53,7 @@ configure)
     # DerbyNet's database.
     if ! getent passwd "$USER_NAME" >/dev/null 2>&1; then
         adduser --system --group --home /var/lib/derbynet-replay --no-create-home \
-            --gecos "DerbyNet replay recorder" "$USER_NAME"
+            --comment "DerbyNet replay recorder" "$USER_NAME"
     fi
     for g in video render www-data; do
         if getent group "$g" >/dev/null 2>&1; then
