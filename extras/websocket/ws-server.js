@@ -1,15 +1,22 @@
 console.log("Server started");
 
 // Websockets connect to ws_port; raw TCP connections (from PHP) come on trigger_port
-const ws_port = 8010;
-const trigger_port = 8020;
+// Configurable by environment: WS_HOST, WS_PORT, WS_TRIGGER_PORT.
+const ws_host = process.env.WS_HOST || '127.0.0.1';
+const ws_port = parseInt(process.env.WS_PORT || '8010');
+const trigger_port = parseInt(process.env.WS_TRIGGER_PORT || '8020');
 
 const WebSocket = require('ws');
-const wss = new WebSocket.Server({ port: 8010 });
+const wss = new WebSocket.Server({ host: ws_host, port: ws_port });
 
 var by_url = [];
 
-function forward_msg(url, ws, json, msg_string) {
+// A message with a topic goes only to clients subscribed to that topic.  A
+// message without a topic follows the prefix/recipient rules.  Only messages
+// that arrived on the trigger port (from PHP) are marked trusted; the caller
+// sets json.trusted before calling.
+function forward_msg(url, ws, json) {
+  var msg_string = JSON.stringify(json);
   if (!by_url.hasOwnProperty(url)) {
     console.log("No websockets from " + url);
     return;
@@ -17,7 +24,10 @@ function forward_msg(url, ws, json, msg_string) {
   by_url[url].forEach(function each(client) {
     if (client.readyState === WebSocket.OPEN &&
         client != ws &&
-        (json.prefix == undefined || client.subscriber.startsWith(json.prefix)) &&
+        (json.topic == undefined ||
+         (Array.isArray(client.topics) && client.topics.includes(json.topic))) &&
+        (json.prefix == undefined ||
+         (typeof client.subscriber == 'string' && client.subscriber.startsWith(json.prefix))) &&
         (json.recipient == undefined || json.recipient == client.subscriber)) {
       console.log('  forwarding to ' + client.subscriber);
       client.send(msg_string);
@@ -41,11 +51,13 @@ wss.on('connection', function connection(ws, req) {
       if (json.subscriber != undefined) {
         console.log('   subscription message from ' + json.subscriber);
         ws.subscriber = json.subscriber;
+        ws.topics = Array.isArray(json.topics) ? json.topics : [];
         ws.send(JSON.stringify({type: 'subscription',
                                 url: req.url,
                                 subscribed: ws.subscriber}));
       } else {
-        forward_msg(req.url, ws, json, msg_string);
+        json.trusted = false;
+        forward_msg(req.url, ws, json);
       }
     } catch (e) {
       console.log('Exception parsing JSON', e);
@@ -108,14 +120,16 @@ const tcp_server = net.createServer((socket) => {
       if (buf[0] != ch_atsign) {
         console.log("Unrecognized: " + buf.toString());
         socket.end();
+        buf = Buffer.alloc(0);
       } else {
         var len = 0;
         for (var i = 1; i < buf.length && buf[i] != ch_newline; ++i) {
           if (ch_zero <= buf[i] && buf[i] <= ch_nine) {
             len = len * 10 + (buf[i] - ch_zero);
           } else {
-            console.log('Unrecognized at ' + i + ': ' + buffer[i]);
+            console.log('Unrecognized at ' + i + ': ' + buf[i]);
             socket.end();
+            buf = Buffer.alloc(0);
             break;
           }
         }
@@ -125,7 +139,8 @@ const tcp_server = net.createServer((socket) => {
             var msg_string = buf.toString('utf8', i + 1, i + 1 + len);
             var json = JSON.parse(msg_string);
             console.log((new Date()).toUTCString(), "trigger:", json);
-            forward_msg((new URL(json.url)).pathname, null, json, msg_string);
+            json.trusted = true;
+            forward_msg((new URL(json.url, 'http://x')).pathname, null, json);
           } catch(e) {
             console.log('Exception parsing JSON', e);
             socket.end();
@@ -153,6 +168,6 @@ tcp_server.on("error", (error) => {
   console.log(`Server Error: ${error.message}`);
 });
 
-tcp_server.listen(trigger_port, () => {
+tcp_server.listen(trigger_port, ws_host, () => {
   console.log(`TCP socket server is running on port: ${trigger_port}`);
 });

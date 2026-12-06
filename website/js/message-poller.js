@@ -44,10 +44,19 @@ function make_id_string(stem) {
   return id;
 }
 
+// A g_websocket_url starting with '/' is a path on the current host; build the
+// full ws:/wss: url from location.
+function websocket_url() {
+  if (g_websocket_url.startsWith('/')) {
+    return (location.protocol == 'https:' ? 'wss:' : 'ws:') + '//' + location.host + g_websocket_url;
+  }
+  return g_websocket_url;
+}
+
 function MessagePoller(recipient, on_message, topics = []) {
   let poller = this;
   if (g_websocket_url != undefined && g_websocket_url != '') {
-    var ws = new WebSocket(g_websocket_url);
+    var ws = new WebSocket(websocket_url());
     var closing = false;
     var messages_pending_open = [];
 
@@ -81,7 +90,7 @@ function MessagePoller(recipient, on_message, topics = []) {
           // Try to reconnect, but allow a 10s cooling-off delay.
           setTimeout(function() {
             console.log('Attempting to re-establish websocket connection');
-            ws = new WebSocket(g_websocket_url);
+            ws = new WebSocket(websocket_url());
             init();
           }, 10000);
         }

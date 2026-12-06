@@ -1,0 +1,8 @@
+{
+  "name": "derbynet-ws-server",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "test": "NODE_PATH=/usr/share/nodejs node --test test/"
+  }
+}
