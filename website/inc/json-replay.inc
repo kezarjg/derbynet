@@ -10,6 +10,20 @@ function json_replay() {
   } else if ($replay['state'] == REPLAY_CONNECTED) {
     $msg = $replay['reported_status'].' ('.(time() - $replay['last_contact']).' sec.)';
     $icon = 'img/status/ok.png';
+    // The recorder add-on reports its frame rate and free disk space.
+    $report = json_decode(read_raceinfo('replay-recorder-report', ''), true);
+    if (is_array($report)) {
+      $details = array();
+      if (isset($report['fps']) && is_numeric($report['fps'])) {
+        $details[] = round($report['fps']).' fps';
+      }
+      if (isset($report['free_bytes']) && is_numeric($report['free_bytes'])) {
+        $details[] = round($report['free_bytes'] / 1e9, 1).' GB free';
+      }
+      if (count($details)) {
+        $msg .= ' '.implode(', ', $details);
+      }
+    }
   } else {
     $msg = 'TROUBLE: '.$replay['trouble'];
     $icon = 'img/status/trouble.png';

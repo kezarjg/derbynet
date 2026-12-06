@@ -147,7 +147,7 @@ function send_replay_TEST() {
 
   $num_showings = read_raceinfo('replay-num-showings', '2');
   $rate = read_raceinfo('replay-rate', '50');
-  send_replay_message("TEST ".$skipback." ".$num_showings." ".$rate);
+  return send_replay_message("TEST ".$skipback." ".$num_showings." ".$rate);
 }
 
 // "START video_name_root  -- start recording video\r\n"
