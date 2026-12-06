@@ -189,6 +189,8 @@ function handle_replay_message(cmdline) {
       function() {
         // Only trigger if not preempted by a REPLAY message
         if (!g_preempted) {
+          // Suppress the timer's later REPLAY message for this heat.
+          g_preempted = true;
           console.log(ts(), 'Triggering replay from timeout after RACE_STARTS', root);
           on_replay(root);
         } else {
