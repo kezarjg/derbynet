@@ -16,6 +16,10 @@ $path = request_path();
 
 $url = $server . $path;
 
+// When the replay recorder add-on is running, it records and announces clips;
+// this page just plays them.
+$clip_mode = read_raceinfo_boolean('replay-clip-mode');
+
 $last = strrpos($url, '/');
 if ($last === false) {
   $last = -1;
@@ -35,14 +39,19 @@ if (isset($_REQUEST['address'])) {
 <script type="text/javascript" src="js/screenfull.min.js"></script>
 <!-- WebRTC adapter: a shim to insulate apps from spec changes and prefix differences in WebRTC.
      Latest: https://webrtc.github.io/adapter/adapter-latest.js -->
-<script type="text/javascript" src="js/adapter.js"></script>
 <script type="text/javascript" src="js/message-poller.js"></script>
+<?php if ($clip_mode) { ?>
+<script type="text/javascript" src="js/replay-clip-player.js?v=<?php echo time(); ?>"></script>
+<?php } else { ?>
+<script type="text/javascript" src="js/adapter.js"></script>
 <script type="text/javascript" src="js/viewer-signaling.js"></script>
 <script type="text/javascript" src="js/video-capture.js"></script>
 <script type="text/javascript" src="js/circular-frame-buffer.js?v=<?php echo time(); ?>"></script>
 <script type="text/javascript" src="js/video-device-picker.js"></script>
+<?php } ?>
 <script type="text/javascript">
 
+g_clip_mode = <?php echo $clip_mode ? "true" : "false"; ?>;
 g_websocket_url = <?php echo json_encode(read_raceinfo('_websocket_url', '')); ?>;
 // If using websockets to listen for replay messages, this variable will hold
 // the websocket object.
@@ -74,7 +83,17 @@ function poll_once_for_replay() {
 }
 
 function listen_for_replay_messages() {
-  if (g_websocket_url != "") {
+  if (g_clip_mode) {
+    // The recorder is the sole replay status source in clip mode, so there's no
+    // replay.message polling.
+    if (g_websocket_url != "") {
+      g_trigger_websocket = new MessagePoller(make_id_string('replay-'),
+                                              function(msg) { handle_replay_message(msg.cmd); },
+                                              ['replay-commands']);
+    } else {
+      console.log('Clip mode requires a websocket url; no clips will be received');
+    }
+  } else if (g_websocket_url != "") {
     // g_trigger_websocket is the websocket on which we listen for replay messages
     g_trigger_websocket = new MessagePoller(make_id_string('replay-'),
                                             function(msg) { handle_replay_message(msg.cmd); },
@@ -147,6 +166,13 @@ function ts() {
 
 function handle_replay_message(cmdline) {
   console.log(ts(), '* Replay message:', cmdline, 'g_preempted=' + g_preempted, 'g_replay_timeout=' + g_replay_timeout);
+  if (g_clip_mode) {
+    // Everything but PLAY_CLIP (REPLAY, RACE_STARTS, START, ...) is ignored.
+    if (cmdline.startsWith("PLAY_CLIP")) {
+      play_clip(cmdline);
+    }
+    return;
+  }
   var root = g_video_name_root;
   if (cmdline.startsWith("HELLO")) {
   } else if (cmdline.startsWith("TEST")) {
@@ -279,7 +305,7 @@ function on_device_selection(selectq) {
 }
 
 $(function() {
-    if (typeof(window.MediaRecorder) == 'undefined') {
+    if (!g_clip_mode && typeof(window.MediaRecorder) == 'undefined') {
       g_upload_videos = false;
       $("#user_agent").text(navigator.userAgent);
       $("#recorder-warning").removeClass('hidden');
@@ -288,6 +314,9 @@ $(function() {
 
 
 $(function() {
+    if (g_clip_mode) {
+      return;
+    }
     if (typeof(navigator.mediaDevices) == 'undefined') {
       $("#no-camera-warning").removeClass('hidden');
       if (window.location.protocol == 'http:') {
@@ -329,6 +358,9 @@ function upload_video(root, blob) {
 
 
 function on_replay(root) {
+  if (g_clip_mode) {
+    return;
+  }
   console.log(ts(), '* on_replay called, root=' + root);
   if (root != g_video_name_root) {
     console.log(ts(), '** WARNING: root mismatch: root=', root, ', g_video_name_root=', g_video_name_root);
@@ -480,6 +512,8 @@ $(window).on('resize', function(event) { on_setup(); });
   </canvas>
 </div>
 
+<div id="clip-background" class="hidden full-window"></div>
+
 <div id="replay-setup" class="full-window block_buttons">
   <?php make_banner('Replay'); ?>
   <div id="recorder-warning" class="hidden">
@@ -492,6 +526,9 @@ $(window).on('resize', function(event) { on_setup(); });
      <h2 id='reject'>Access to cameras is blocked.</h2>
   </div>
 
+  <?php if ($clip_mode) { ?>
+  <p style="text-align: center; font-size: 18px;">Clip mode: clips are recorded by the replay recorder.</p>
+  <?php } else { ?>
   <div id="preview-container">
     <video id="preview" autoplay="true" muted="true" playsinline="true">
     </video>
@@ -506,6 +543,7 @@ $(window).on('resize', function(event) { on_setup(); });
     <p id="recording-stream-info" class="hidden">
       Recording at <span id="recording-stream-size"></span>
     </p>
+  <?php } ?>
 
   <div id="replay-setup-controls" style="margin-left: 25%; margin-right: 25%;">
 
@@ -518,11 +556,13 @@ $(window).on('resize', function(event) { on_setup(); });
     <input type="text" name="inner_url" id="inner_url" size="50"
            value="<?php echo htmlspecialchars($kiosk_url, ENT_QUOTES, 'UTF-8'); ?>"/>
 
+    <?php if (!$clip_mode) { ?>
     <p style="font-size: 1em; margin-left: 10%;">Delay playback by:
     <input type="number" name="delay" id="delay" min="0" step="0.1" value="0.0" size="8"
            style="font-size: 1em; width: 5em; "/>
     (s) after heat ends
     </p>
+    <?php } ?>
 
     <input type="button" value="Proceed" onclick="on_proceed();"/>
   </div>

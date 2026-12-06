@@ -106,3 +106,12 @@ h3#reject {
 #log p.stream {
   text-align: center;
 }
+
+#clip-background {
+  background-color: black;
+  z-index: 10;
+}
+#clip-video {
+  object-fit: contain;
+  background-color: black;
+}
