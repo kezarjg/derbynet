@@ -1,0 +1,24 @@
+[Unit]
+Description=DerbyNet replay recorder
+Documentation=file:///usr/share/doc/derbynet-replay/README.md
+After=network.target derbynet-replay-ws.service
+Wants=derbynet-replay-ws.service
+# Stays inactive until the admin has created the config (see README.md).
+ConditionPathExists=/etc/derbynet-replay.conf
+
+[Service]
+User=derbynet-replay
+Group=derbynet-replay
+# video, render and www-data come from the user's group list (postinst).
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/share/derbynet-replay/derbynet-replay
+Restart=always
+RestartSec=3
+Nice=5
+IOSchedulingClass=idle
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

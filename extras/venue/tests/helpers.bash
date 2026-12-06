@@ -34,11 +34,12 @@ f="$FIXTURES/${url##*/}"
 if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi'
 }
 
-# make_deb VERSION OUTFILE: build a real minimal derbynet-server .deb.
+# make_deb VERSION OUTFILE [PACKAGE]: build a real minimal .deb (default
+# package derbynet-server).
 make_deb() {
-  local d="$BATS_TEST_TMPDIR/debroot-$1"
+  local pkg="${3:-derbynet-server}" d="$BATS_TEST_TMPDIR/debroot-${3:-derbynet-server}-$1"
   mkdir -p "$d/DEBIAN"
-  printf 'Package: derbynet-server\nVersion: %s\nArchitecture: all\nMaintainer: test <t@example.com>\nDescription: test package\n' "$1" > "$d/DEBIAN/control"
+  printf 'Package: %s\nVersion: %s\nArchitecture: all\nMaintainer: test <t@example.com>\nDescription: test package\n' "$pkg" "$1" > "$d/DEBIAN/control"
   dpkg-deb -Zgzip --build "$d" "$2" >/dev/null
 }
 
@@ -46,6 +47,12 @@ make_deb() {
 publish_fixture() {
   make_deb "$1" "$FIXTURES/derbynet-server-venue.deb"
   (cd "$FIXTURES" && sha256sum derbynet-server-venue.deb > derbynet-server-venue.deb.sha256)
+}
+
+# publish_replay_fixture VERSION: the replay package, as the workflow names it.
+publish_replay_fixture() {
+  make_deb "$1" "$FIXTURES/derbynet-replay-venue.deb" derbynet-replay
+  (cd "$FIXTURES" && sha256sum derbynet-replay-venue.deb > derbynet-replay-venue.deb.sha256)
 }
 
 # curl stub for a whole update run: localhost URLs answer like a DerbyNet
@@ -81,8 +88,13 @@ f="$FIXTURES/${url##*/}"
 if [ -n "$out" ]; then cp "$f" "$out"; else cat "$f"; fi'
 }
 
-# Installed-package and apt stubs backed by files in the test dir.
+# Installed-package and apt stubs backed by files in the test dir: "installed"
+# is the derbynet-server version, "replay-installed" the derbynet-replay one
+# (absent file = not installed).
 stub_dpkg_and_apt() {
-  stub dpkg-query '[ -f "$BATS_TEST_TMPDIR/installed" ] && cat "$BATS_TEST_TMPDIR/installed" || exit 1'
+  stub dpkg-query 'f="$BATS_TEST_TMPDIR/installed"; pre=""
+case "$*" in *derbynet-replay*) f="$BATS_TEST_TMPDIR/replay-installed"; pre="ii |";; esac
+[ -f "$f" ] || exit 1
+printf "%s%s" "$pre" "$(cat "$f")"'
   stub apt-get 'echo "$*" >> "$BATS_TEST_TMPDIR/apt.log"'
 }

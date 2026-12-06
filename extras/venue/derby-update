@@ -11,6 +11,8 @@
 #        derby-update --rollback      reinstall the previous cached build (data untouched)
 #        derby-update --restore FILE  put a data backup back in place
 #        derby-update --status        show installed / latest versions and backups
+#        add --with-replay to also install the replay recorder (derbynet-replay);
+#        it is updated on every run once installed
 #        add --force to run while a heat is in progress
 
 DERBY_RELEASE_BASE="${DERBY_RELEASE_BASE:-https://github.com/kezarjg/derbynet/releases}"
@@ -22,6 +24,8 @@ DERBY_SBIN="${DERBY_SBIN:-/usr/local/sbin}"
 DERBY_CONFIG_DIR="${DERBY_CONFIG_DIR:-/var/www/html/derbynet/local}"
 
 DEB_ASSET="derbynet-server-venue.deb"
+REPLAY_ASSET="derbynet-replay-venue.deb"
+DERBY_WITH_REPLAY="${DERBY_WITH_REPLAY:-0}"
 # DerbyNet's setup (written by setup.php).  The derbynet-server package's prerm
 # deletes these on every upgrade, not just on removal, so install_deb keeps them.
 SETUP_FILES="config-database.inc config-roles.inc"
@@ -37,15 +41,15 @@ asset_url() {
   fi
 }
 
-# fetch_release TAG DESTDIR: download and verify the server .deb.
-# Prints the .deb path on success; on any failure removes partial files and
-# returns 1.
+# fetch_release TAG DESTDIR [ASSET]: download and verify a .deb (default: the
+# server's).  Prints the .deb path on success; on any failure removes partial
+# files and returns 1.
 fetch_release() {
-  local tag="$1" dest="$2"
-  local deb="$dest/$DEB_ASSET" sum="$dest/$DEB_ASSET.sha256"
-  if curl -fsSL -o "$deb" "$(asset_url "$tag" "$DEB_ASSET")" \
-     && curl -fsSL -o "$sum" "$(asset_url "$tag" "$DEB_ASSET.sha256")" \
-     && (cd "$dest" && sha256sum --quiet -c "$DEB_ASSET.sha256" >/dev/null 2>&1); then
+  local tag="$1" dest="$2" asset="${3:-$DEB_ASSET}"
+  local deb="$dest/$asset" sum="$dest/$asset.sha256"
+  if curl -fsSL -o "$deb" "$(asset_url "$tag" "$asset")" \
+     && curl -fsSL -o "$sum" "$(asset_url "$tag" "$asset.sha256")" \
+     && (cd "$dest" && sha256sum --quiet -c "$asset.sha256" >/dev/null 2>&1); then
     rm -f "$sum"
     echo "$deb"
     return 0
@@ -63,6 +67,14 @@ deb_version() {
 # installed_version: installed derbynet-server version, or empty if none.
 installed_version() {
   dpkg-query -W -f='${Version}' derbynet-server 2>/dev/null || true
+}
+
+# replay_installed_version: installed derbynet-replay version, or empty if it
+# isn't installed (a removed package with leftover config doesn't count).
+replay_installed_version() {
+  local s
+  s="$(dpkg-query -W -f='${db:Status-Abbrev}|${Version}' derbynet-replay 2>/dev/null)" || return 0
+  case "$s" in ii*) echo "${s#*|}" ;; esac
 }
 
 # racing_now: true (0) only while the timer reports a staged (3) or running (4)
@@ -293,6 +305,40 @@ install_deb() {
   return "$rc"
 }
 
+# update_replay TAG: install or upgrade derbynet-replay from release TAG, if it
+# is installed or --with-replay was given.  Runs after the server install (the
+# replay package depends on the server).  Returns 1 if it was wanted but could
+# not be fetched or installed.
+update_replay() {
+  local tag="$1" cur tmp deb new cached
+  cur="$(replay_installed_version)"
+  if [ -z "$cur" ] && [ "$DERBY_WITH_REPLAY" != 1 ]; then
+    return 0
+  fi
+  tmp="$(mktemp -d)"
+  if ! deb="$(fetch_release "$tag" "$tmp" "$REPLAY_ASSET")"; then
+    rm -rf "$tmp"
+    echo "derby-update: could not get the replay package from release '$tag'; it is unchanged" >&2
+    return 1
+  fi
+  new="$(deb_version "$deb")"
+  if [ "$new" = "$cur" ]; then
+    echo "replay already at $new"
+    rm -rf "$tmp"
+    return 0
+  fi
+  mkdir -p "$DERBY_CACHE_DIR"
+  cached="$DERBY_CACHE_DIR/derbynet-replay_${new}_all.deb"
+  cp "$deb" "$cached"
+  rm -rf "$tmp"
+  prune "$DERBY_CACHE_DIR" 'derbynet-replay_*_all.deb' 5
+  if ! apt-get install -y --allow-downgrades "$cached"; then
+    echo "derby-update: installing the replay package failed" >&2
+    return 1
+  fi
+  echo "installed replay ${new} (was ${cur:-none})"
+}
+
 # cmd_update [TAG]: install release TAG (default: latest).
 cmd_update() {
   local tag="${1:-latest}" tmp deb new cur cached
@@ -307,6 +353,7 @@ cmd_update() {
   if [ "$new" = "$cur" ]; then
     echo "already at $new"
     rm -rf "$tmp"
+    update_replay "$tag" || return 8
     return 0
   fi
   local backup
@@ -328,6 +375,7 @@ cmd_update() {
   fi
   self_update "$tag"
   echo "installed ${new} (was ${cur:-none})"
+  update_replay "$tag" || return 8
 }
 
 # cmd_rollback: reinstall the newest cached build older than the installed
@@ -369,6 +417,11 @@ cmd_status() {
   rm -rf "$tmp"
   echo "installed: ${installed:-none}"
   echo "latest: $latest"
+  local replay
+  replay="$(replay_installed_version)"
+  if [ -n "$replay" ]; then
+    echo "replay: $replay"
+  fi
   echo "recent backups:"
   # shellcheck disable=SC2012  # names are our own timestamped files
   ls -1t "$DERBY_BACKUP_DIR"/derbynet-*.tar.gz 2>/dev/null | head -3 | sed 's/^/  /' || true
@@ -384,6 +437,7 @@ main() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --force) DERBY_FORCE=1 ;;
+      --with-replay) DERBY_WITH_REPLAY=1 ;;
       --status) cmd=status ;;
       --rollback) cmd=rollback ;;
       --version) cmd=update; arg="${2:-}"; shift ;;

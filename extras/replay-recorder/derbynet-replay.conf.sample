@@ -1,0 +1,36 @@
+# DerbyNet replay recorder.  Copy to /etc/derbynet-replay.conf, edit, and run
+# "sudo derbynet-replay-ctl enable":
+#
+#   sudo install -m 0640 -o root -g derbynet-replay \
+#       /usr/share/derbynet-replay/derbynet-replay.conf.sample /etc/derbynet-replay.conf
+#   sudoedit /etc/derbynet-replay.conf
+#
+# The file holds the Timer role's password: keep it 0640 root:derbynet-replay.
+# Every key is optional; the values shown are the defaults on the venue PC.
+
+# DerbyNet's URL, as seen from this machine.
+server_url = http://localhost/derbynet
+
+# The DerbyNet role the recorder logs in as, and its password.  "CHANGE-ME"
+# is a placeholder: "derbynet-replay-ctl enable" refuses to run while it is
+# there.  If the Timer role has no password, leave the value empty.
+timer_user = Timer
+timer_password = CHANGE-ME
+
+# Where DerbyNet's website is installed, and its config directory (the one
+# holding config-database.inc).  Empty config_dir means <website_dir>/local.
+website_dir = /var/www/html/derbynet
+config_dir = /var/www/html/derbynet/local
+
+# The recorder's own settings (camera.json) and its scratch buffer.
+state_dir = /var/lib/derbynet-replay
+shm_dir = /dev/shm/derbynet-replay
+
+# The replay WebSocket: the path is what the browsers use (nginx forwards it to
+# port 8010), and ws_trigger ("port:host") is what PHP is told to connect to; it
+# is written to RaceInfo as is.
+ws_url = ws://127.0.0.1:8010/derbynet/ws
+ws_trigger = 8020:127.0.0.1
+
+# The PHP command line interpreter, used to read and write RaceInfo.
+php = php

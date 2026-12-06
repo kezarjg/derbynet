@@ -1,0 +1,25 @@
+[Unit]
+Description=DerbyNet replay WebSocket service
+Documentation=file:///usr/share/doc/derbynet-replay/README.md
+After=network.target
+
+[Service]
+User=derbynet-replay
+Group=derbynet-replay
+Environment=NODE_PATH=/usr/share/nodejs
+# Browsers reach 8010 through nginx (/derbynet/ws); PHP triggers on 8020.
+# Both listen on localhost only.
+Environment=WS_HOST=127.0.0.1
+Environment=WS_PORT=8010
+Environment=WS_TRIGGER_PORT=8020
+ExecStart=/usr/bin/node /usr/share/derbynet-replay/ws-server.js
+Restart=always
+RestartSec=3
+Nice=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

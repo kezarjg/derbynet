@@ -1,0 +1,21 @@
+Package: derbynet-replay
+Maintainer: Jerry Kezar <jerry@kezarnet.com>
+Version: 11.0-@BUILD@
+Priority: optional
+Architecture: all
+Depends: derbynet-server,
+        adduser,
+        python3 (>= 3.11),
+        python3-websockets,
+        ffmpeg,
+        v4l-utils,
+        nodejs,
+        node-ws,
+        i965-va-driver | intel-media-va-driver,
+        php-cli
+Enhances: derbynet-server
+Description: Instant replay recorder for the DerbyNet race management server
+ Keeps a rolling buffer of the finish-line camera, cuts a clip for each heat
+ and hands it to DerbyNet, with a WebSocket service that delivers replay
+ commands to the browsers.  Installed but inactive until
+ /etc/derbynet-replay.conf is created and "derbynet-replay-ctl enable" is run.

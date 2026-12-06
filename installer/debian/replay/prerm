@@ -1,0 +1,31 @@
+#!/bin/sh
+# derbynet-replay prerm.  Only a removal undoes anything; an upgrade keeps it all.
+# DERBYNET_REPLAY_ROOT (empty in real use) prefixes every path, for tests.
+set -e
+
+R="${DERBYNET_REPLAY_ROOT:-}"
+SITE="$R/etc/nginx/sites-available/default"
+MARK="# derbynet-replay"
+
+case "$1" in
+remove|deconfigure)
+    # Stop the units and clear the RaceInfo keys; a failure here (DerbyNet not
+    # set up, say) must not block the removal.
+    if [ -x "$R/usr/bin/derbynet-replay-ctl" ]; then
+        "$R/usr/bin/derbynet-replay-ctl" disable ||
+            echo "derbynet-replay: could not fully disable (continuing)" >&2
+    fi
+
+    if [ -f "$SITE" ] && grep -qF "$MARK" "$SITE"; then
+        sed -i -e '\|include derbynet/replay-websocket.snippet; '"$MARK"'|d' "$SITE"
+        if nginx -t; then
+            nginx -s reload || echo "derbynet-replay: nginx did not reload" >&2
+        else
+            echo "derbynet-replay: nginx -t fails; not reloading nginx" >&2
+        fi
+    fi
+    rm -f "$R/usr/bin/derbynet-replay"
+    ;;
+esac
+
+exit 0

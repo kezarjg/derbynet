@@ -52,6 +52,7 @@ in `/var/lib/derbynet-timer` grow by about 1 KB a minute.
 | `sudo derby-update --rollback` | Reinstalls the newest cached build older than the installed one. Code only; the data isn't touched. |
 | `sudo derby-update --restore /var/backups/derbynet/derbynet-….tar.gz` | Puts a data backup back. It takes a safety backup first, stops php-fpm and the mirror agent (if it's running) while it extracts, removes stale SQLite journal/WAL files beside the restored databases, then starts them again. |
 | `derby-update --status` | Shows the installed version, the latest version and the newest backups. |
+| add `--with-replay` | Also installs the replay recorder (`derbynet-replay`, see `extras/replay-recorder/README.md`). Once it is installed, every `derby-update` upgrades it, after the server (it depends on it), from `derbynet-replay-venue.deb` in the same release. It isn't backed up or rolled back by `--rollback`, and a problem with it is reported (exit status 8) without undoing the server update. |
 | add `--force` | Runs even while a heat is staged or running. Normally it refuses. |
 
 - **Backups:** `/var/backups/derbynet/` keeps 20. Each one covers
@@ -60,7 +61,7 @@ in `/var/lib/derbynet-timer` grow by about 1 KB a minute.
   writes, with one retry. The copy is staged in `/var/backups/derbynet/.stage.*`
   (not the small tmpfs `/tmp`) and removed afterwards; the backup is refused if
   that disk lacks room for twice the data.
-- **Package cache:** `/var/cache/derby-update/` keeps 5.
+- **Package cache:** `/var/cache/derby-update/` keeps 5 server packages and 5 replay packages.
 - **Setup files:** DerbyNet's own package deletes `local/config-database.inc`
   and `local/config-roles.inc` on every upgrade (its `prerm` doesn't tell an
   upgrade from a removal). `derby-update` saves them before installing and

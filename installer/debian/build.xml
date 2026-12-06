@@ -13,6 +13,8 @@
     <property name="docs" location="../../docs"/>
     <property name="docs-dist" location="${docs}/dist"/>
     <property name="extras" location="../../extras"/>
+    <property name="replay-recorder" location="../../extras/replay-recorder"/>
+    <property name="websocket" location="../../extras/websocket"/>
     <property name="output-dir" location="../../.."/>
     <property name="nginx-configs" location="../nginx-configs"/>
     
@@ -31,6 +33,9 @@
               value="derbynet-timer_${release-series}-${git-rev-count}${git-dirty}-${DSTAMP}"/>
     <property name="deb-extras-label"
               value="derbynet-extras_${release-series}-${git-rev-count}${git-dirty}-${DSTAMP}"/>
+
+    <property name="deb-replay-label"
+              value="derbynet-replay_${release-series}-${git-rev-count}${git-dirty}-${DSTAMP}"/>
 
     <!-- debian-root is where we assemble the files we intend to install on the
          destination system -->
@@ -271,7 +276,91 @@
         <delete dir="${debian-stage}"/>
     </target>
 
-    <target name="dist" depends="debian-server, debian-timer, debian-extras">
+    <!-- The replay recorder add-on is staged apart from debian-root, whose
+         etc/nginx the server package takes wholesale. -->
+    <property name="replay-root" location="derbynet-replay_${release-series}-${git-rev-count}${git-dirty}"/>
+
+    <target name="debian-stage-replay">
+        <mkdir dir="${replay-root}/usr/share/derbynet-replay"/>
+        <copy todir="${replay-root}/usr/share/derbynet-replay">
+            <fileset dir="${replay-recorder}">
+                <include name="derbynet-replay"/>
+                <include name="raceinfo.php"/>
+                <include name="derbynet-replay.conf.sample"/>
+                <include name="derbynet_replay/*.py"/>
+            </fileset>
+            <fileset dir="${websocket}">
+                <include name="ws-server.js"/>
+            </fileset>
+        </copy>
+        <copy todir="${replay-root}/usr/bin">
+            <fileset dir="${replay-recorder}">
+                <include name="derbynet-replay-ctl"/>
+            </fileset>
+        </copy>
+        <copy todir="${replay-root}/usr/lib/systemd/system">
+            <fileset dir="${replay-recorder}/systemd">
+                <include name="*.service"/>
+            </fileset>
+        </copy>
+        <copy todir="${replay-root}/etc/nginx/derbynet">
+            <fileset dir="${replay-recorder}/nginx">
+                <include name="replay-websocket.snippet"/>
+            </fileset>
+        </copy>
+        <copy todir="${replay-root}/usr/share/doc/derbynet-replay">
+            <fileset dir="${replay-recorder}">
+                <include name="README.md"/>
+            </fileset>
+        </copy>
+    </target>
+
+    <target name="debian-replay" depends="debian-stage-replay">
+        <mkdir dir="${debian-stage}"/>
+        <tar destfile="${debian-stage}/data.tar.gz" compression="gzip">
+            <tarfileset dir="${replay-root}" username="root" group="root" uid="0" gid="0">
+                <include name="usr/**"/>
+                <include name="etc/**"/>
+                <exclude name="usr/bin/derbynet-replay-ctl"/>
+                <exclude name="usr/share/derbynet-replay/derbynet-replay"/>
+            </tarfileset>
+            <!-- Executables -->
+            <tarfileset dir="${replay-root}" filemode="755" username="root" group="root" uid="0" gid="0">
+                <include name="usr/bin/derbynet-replay-ctl"/>
+                <include name="usr/share/derbynet-replay/derbynet-replay"/>
+            </tarfileset>
+        </tar>
+
+        <copy file="./replay/control" tofile="${debian-stage}/control">
+            <filterchain>
+                <replacetokens>
+                    <token key="BUILD" value="${git-rev-count}"/>
+                </replacetokens>
+            </filterchain>
+        </copy>
+        <tar destfile="${debian-stage}/control.tar.gz" compression="gzip">
+            <tarfileset file="./replay/conffiles"/>
+            <tarfileset file="${debian-stage}/control"/>
+            <tarfileset file="./replay/postinst" filemode="755"/>
+            <tarfileset file="./replay/prerm" filemode="755"/>
+        </tar>
+        <delete file="${debian-stage}/control" failonerror="false" quiet="true"/>
+
+        <echo file="${debian-stage}/debian-binary">2.0&#10;</echo>
+
+        <delete file="${output-dir}/${deb-replay-label}.deb" failonerror="false" quiet="true"/>
+        <exec executable="ar">
+            <arg value="-q"/>
+            <arg value="${output-dir}/${deb-replay-label}.deb"/>
+            <arg value="${debian-stage}/debian-binary"/>
+            <arg value="${debian-stage}/control.tar.gz"/>
+            <arg value="${debian-stage}/data.tar.gz"/>
+        </exec>
+        <delete dir="${debian-stage}"/>
+        <delete dir="${replay-root}"/>
+    </target>
+
+    <target name="dist" depends="debian-server, debian-timer, debian-extras, debian-replay">
         <delete dir="${debian-root}"/>
     </target>
 </project>

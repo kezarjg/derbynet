@@ -1,0 +1,188 @@
+#!/bin/bash
+#
+# derbynet-replay-ctl: look after the replay recorder on the venue PC.
+#
+# Usage: derbynet-replay-ctl status       systemd states and the recorder's last report
+#        derbynet-replay-ctl enable       start both services at boot and now, and set
+#                                         the RaceInfo keys (needs /etc/derbynet-replay.conf)
+#        derbynet-replay-ctl disable      stop and disable both services, clear the keys
+#        derbynet-replay-ctl still FILE   save one camera frame as FILE (a JPEG)
+#        derbynet-replay-ctl test         send DerbyNet's test replay, as the setup page does
+#
+# Run it with sudo.  Environment, for tests: DERBYNET_REPLAY_CONF (config file),
+# DERBYNET_REPLAY_LIB (where the recorder is installed).
+
+CONF="${DERBYNET_REPLAY_CONF:-/etc/derbynet-replay.conf}"
+LIB="${DERBYNET_REPLAY_LIB:-/usr/share/derbynet-replay}"
+UNITS=(derbynet-replay-ws.service derbynet-replay.service)
+PLACEHOLDER_PASSWORD="CHANGE-ME"
+SERVICE_USER=derbynet-replay
+
+die() { echo "derbynet-replay-ctl: $*" >&2; exit 1; }
+
+# as_service CMD...: run CMD as the service user when we are root, so the
+# database files raceinfo.php touches don't end up owned by root.
+as_service() {
+  if [ "$(id -u)" = 0 ] && command -v runuser >/dev/null 2>&1 && id "$SERVICE_USER" >/dev/null 2>&1; then
+    runuser -u "$SERVICE_USER" -- "$@"
+  else
+    "$@"
+  fi
+}
+
+# load_config: sets the cfg_* variables from the config file (defaults for
+# what it omits).
+cfg_server_url="" cfg_timer_user="" cfg_timer_password="" cfg_website_dir=""
+cfg_config_dir="" cfg_shm_dir="" cfg_php="" cfg_ws_path="" cfg_ws_trigger=""
+load_config() {
+  if [ -e "$CONF" ] && [ ! -r "$CONF" ]; then
+    die "cannot read $CONF (it is 0640 root:$SERVICE_USER; use sudo)"
+  fi
+  local vals
+  mapfile -t vals < <(python3 -I -c '
+import sys
+sys.path.insert(0, sys.argv[2])
+from urllib.parse import urlparse
+from derbynet_replay import config
+c = config.load(sys.argv[1])
+for v in (c.server_url, c.timer_user, c.timer_password, c.website_dir, c.config_dir,
+          c.shm_dir, c.php, urlparse(c.ws_url).path or "/derbynet/ws", c.ws_trigger):
+    print(v)
+' "$CONF" "$LIB")
+  [ "${#vals[@]}" = 9 ] || die "cannot read the recorder's configuration (is $LIB installed?)"
+  cfg_server_url="${vals[0]}" cfg_timer_user="${vals[1]}" cfg_timer_password="${vals[2]}"
+  cfg_website_dir="${vals[3]}" cfg_config_dir="${vals[4]}" cfg_shm_dir="${vals[5]}"
+  cfg_php="${vals[6]}" cfg_ws_path="${vals[7]}" cfg_ws_trigger="${vals[8]}"
+}
+
+# need_config: for commands that act on the recorder's settings.
+need_config() {
+  [ -e "$CONF" ] || die "$CONF does not exist. Create it first:
+  sudo install -m 0640 -o root -g $SERVICE_USER $LIB/derbynet-replay.conf.sample $CONF
+  sudoedit $CONF"
+  load_config
+  if [ "$cfg_timer_password" = "$PLACEHOLDER_PASSWORD" ]; then
+    die "$CONF still has the placeholder timer_password ($PLACEHOLDER_PASSWORD); edit it first"
+  fi
+}
+
+# raceinfo ARGS...: run raceinfo.php (get/set/delete KEY [VALUE]).
+raceinfo() {
+  DERBYNET_WEBSITE_DIR="$cfg_website_dir" DERBYNET_CONFIG_DIR="$cfg_config_dir" \
+    as_service "$cfg_php" "$LIB/raceinfo.php" "$@"
+}
+
+cmd_status() {
+  local u rc=0
+  for u in "${UNITS[@]}"; do
+    printf '%-28s %s (%s)\n' "$u" "$(systemctl is-active "$u" 2>&1)" "$(systemctl is-enabled "$u" 2>&1)"
+    systemctl is-active --quiet "$u" || rc=3
+  done
+  if [ ! -e "$CONF" ]; then
+    echo "$CONF: missing (the recorder stays inactive until it exists)"
+  fi
+  echo "recorder report:"
+  as_service "$LIB/derbynet-replay" --config "$CONF" --status || rc=3
+  return "$rc"
+}
+
+cmd_enable() {
+  need_config
+  local u
+  # The recorder writes the keys itself once it is running; setting them now
+  # means the replay page works as soon as the units are up.
+  raceinfo set _websocket_url "$cfg_ws_path" || die "could not write RaceInfo (is DerbyNet set up?)"
+  raceinfo set _ws_trigger_port "$cfg_ws_trigger" || die "could not write RaceInfo"
+  raceinfo set replay-clip-mode 1 || die "could not write RaceInfo"
+  for u in "${UNITS[@]}"; do
+    systemctl enable --now "$u" || die "could not start $u"
+  done
+  echo "replay recorder enabled"
+}
+
+cmd_disable() {
+  local u rc=0
+  for u in "${UNITS[@]}"; do
+    systemctl disable --now "$u" 2>/dev/null || systemctl stop "$u" 2>/dev/null || true
+  done
+  # With the units stopped nothing rewrites the keys.  With no config the
+  # defaults (the standard website directory) are used.
+  load_config
+  local k
+  for k in _websocket_url _ws_trigger_port replay-clip-mode; do
+    raceinfo delete "$k" || { echo "derbynet-replay-ctl: could not clear RaceInfo key $k" >&2; rc=1; }
+  done
+  [ "$rc" = 0 ] && echo "replay recorder disabled"
+  return "$rc"
+}
+
+# cmd_still FILE: the camera can only be opened by one process, and the
+# recorder holds it while it runs.  So take the newest complete segment of
+# its buffer (about a second of video) and save a frame from its end.  If
+# there are no segments, fall back to the setup page's preview image.
+cmd_still() {
+  local out="${1:-}" seg preview
+  [ -n "$out" ] || die "usage: derbynet-replay-ctl still FILE"
+  load_config
+  local segs=("$cfg_shm_dir"/segments/seg*.ts)
+  if [ -e "${segs[0]}" ]; then
+    # the last file is still being written; use the one before it if any
+    seg="${segs[${#segs[@]} - 1]}"
+    if [ "${#segs[@]}" -gt 1 ]; then
+      seg="${segs[${#segs[@]} - 2]}"
+    fi
+    ffmpeg -nostdin -loglevel error -y -sseof -0.5 -i "$seg" -frames:v 1 -update 1 -q:v 2 "$out" ||
+      die "could not read a frame from $seg"
+    echo "saved a frame from $seg to $out"
+    return 0
+  fi
+  preview="$cfg_shm_dir/preview.jpg"
+  if [ -s "$preview" ]; then
+    cp "$preview" "$out" || die "could not copy $preview"
+    echo "saved the preview image to $out"
+    return 0
+  fi
+  die "no camera frames in $cfg_shm_dir (is the recorder running?)"
+}
+
+cmd_test() {
+  need_config
+  local jar body
+  jar="$(mktemp)"
+  trap 'rm -f "$jar"' RETURN
+  # the password goes through curl's config on stdin, not the command line
+  local pw="${cfg_timer_password//\\/\\\\}"
+  pw="${pw//\"/\\\"}"
+  body="$(printf 'data-urlencode = "password=%s"\n' "$pw" |
+    curl -fsS -m 10 -c "$jar" --config - \
+      --data-urlencode "action=role.login" --data-urlencode "name=$cfg_timer_user" \
+      "${cfg_server_url%/}/action.php")" || die "could not reach DerbyNet at $cfg_server_url"
+  grep -q '"summary" *: *"success"' <<<"$body" || die "DerbyNet refused the login for '$cfg_timer_user'"
+  body="$(curl -fsS -m 10 -b "$jar" \
+      --data-urlencode "action=replay.recorder-settings" --data-urlencode "command=test" \
+      "${cfg_server_url%/}/action.php")" || die "could not reach DerbyNet at $cfg_server_url"
+  if grep -q '"summary" *: *"success"' <<<"$body"; then
+    echo "test replay sent"
+  else
+    die "DerbyNet did not send the test replay: $body"
+  fi
+}
+
+usage() {
+  sed -n 's/^# \{0,1\}//; /^Usage:/,/^$/p' "$0" | sed '/^$/d' >&2
+}
+
+main() {
+  local cmd="${1:-}"
+  cmd="${cmd#--}"
+  case "$cmd" in
+    status) cmd_status ;;
+    enable) cmd_enable ;;
+    disable) cmd_disable ;;
+    still) cmd_still "${2:-}" ;;
+    test) cmd_test ;;
+    *) usage; exit 2 ;;
+  esac
+}
+
+main "$@"

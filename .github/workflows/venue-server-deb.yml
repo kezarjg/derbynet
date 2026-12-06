@@ -35,7 +35,10 @@ jobs:
       - name: Test venue scripts
         run: bats extras/venue/tests
       - name: Shellcheck venue scripts
-        run: shellcheck extras/venue/derby-update extras/venue/derby-bootstrap
+        run: |
+          shellcheck extras/venue/derby-update extras/venue/derby-bootstrap \
+            extras/replay-recorder/derbynet-replay-ctl \
+            installer/debian/replay/postinst installer/debian/replay/prerm
 
   build:
     needs: test
@@ -88,6 +91,19 @@ jobs:
             echo "built version $built does not match expected $VERSION" >&2
             exit 1
           fi
+          replay=(../derbynet-replay_*.deb)
+          if [ "${#replay[@]}" -ne 1 ] || [ ! -f "${replay[0]}" ]; then
+            echo "expected exactly one derbynet-replay .deb, found: ${replay[*]}" >&2
+            exit 1
+          fi
+          built="$(dpkg-deb -f "${replay[0]}" Version)"
+          if [ "$built" != "$VERSION" ]; then
+            echo "built replay version $built does not match expected $VERSION" >&2
+            exit 1
+          fi
+          cp "${replay[0]}" out/derbynet-replay-venue.deb
+          cp "${replay[0]}" "out/derbynet-replay_${VERSION}_all.deb"
+          (cd out && sha256sum derbynet-replay-venue.deb > derbynet-replay-venue.deb.sha256)
           cp "${debs[0]}" out/derbynet-server-venue.deb
           cp "${debs[0]}" "out/derbynet-server_${VERSION}_all.deb"
           (cd out && sha256sum derbynet-server-venue.deb > derbynet-server-venue.deb.sha256)
@@ -114,7 +130,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$FULL_SHA" \
             --title "venue build $COUNT ($SHA)" \
-            --notes "derbynet-server $VERSION built from $BUILD_REF at $FULL_SHA. Install on the venue PC with \`sudo derby-update\` (or \`sudo derby-update --version $TAG\`)." \
+            --notes "derbynet-server and derbynet-replay $VERSION built from $BUILD_REF at $FULL_SHA. Install on the venue PC with \`sudo derby-update\` (or \`sudo derby-update --version $TAG\`)." \
             "$kind"
 
       - name: Keep the newest 10 venue releases and the newest 10 test builds

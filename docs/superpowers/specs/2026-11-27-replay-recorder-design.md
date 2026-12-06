@@ -44,7 +44,7 @@ before then.
   covers:
   - the onn playback test
   - the recorder
-  - the add-on's WebSocket service and Apache forwarding
+  - the add-on's WebSocket service and nginx forwarding
   - `PLAY_CLIP`
   - clip serving (`video.php`)
   - clip mode in `replay.php`
@@ -155,7 +155,7 @@ before then.
   much more light.
 - **Venue PC:** Dell Inspiron 3050, Celeron J1800 (2 cores, Bay Trail), 1.8 GB
   RAM, Debian 13, headless at the finish line on battery. It runs DerbyNet
-  (Apache + PHP + SQLite), `derby-timer.jar`, and the mirror agent. Its Intel
+  (nginx + PHP-FPM + SQLite), `derby-timer.jar`, and the mirror agent. Its Intel
   GPU has VAAPI JPEG decode and H.264 encode (i965 driver).
 - The C920 (30 fps) stays as a development and backup camera.
 
@@ -228,11 +228,11 @@ A separate package (for example `derbynet-replay-recorder`) next to
   and `render` groups.
 - **The WebSocket service:** `extras/websocket/ws-server.js` under Debian's
   `nodejs` and `node-ws`, listening only on localhost (8010 for browsers via
-  Apache, 8020 for PHP).
-- **An Apache snippet** that forwards a WebSocket path (for example
-  `/derbynet/ws`) to port 8010, so pages loaded over http or https can reach
-  it. It enables `mod_proxy` and `mod_proxy_wstunnel`, which aren't enabled
-  on the venue PC today.
+  nginx, 8020 for PHP).
+- **An nginx snippet** (`/etc/nginx/derbynet/replay-websocket.snippet`,
+  included before `location / {` in `sites-available/default`) that forwards
+  a WebSocket path (`/derbynet/ws`) to port 8010, so pages loaded over http
+  or https can reach it. nginx needs no extra modules.
 - **A control script** in the style of the `headless-camera` branch's
   `camera-ctl`: start, stop, status, a test clip, and camera settings.
 - **A config file** (for example `/etc/derbynet-replay.conf`) holding only the
@@ -249,7 +249,7 @@ A separate package (for example `derbynet-replay-recorder`) next to
   The setup page edits it (below). The settings belong to the installation,
   not to an event, so switching event databases keeps the camera setup.
 
-Both services run at lower CPU and IO priority than Apache and the timer.
+Both services run at lower CPU and IO priority than nginx and the timer.
 **Same machine first (Claude's call, 2026-12-05):** the first build supports
 the recorder only on the DerbyNet server machine, which is our setup. That lets
 it write clips straight into `video-directory` and write its settings straight
@@ -279,7 +279,7 @@ them. The changes:
 - `ws-server.js` routes PHP's messages with `new URL(json.url).pathname`, which
   throws an error for a bare path in Node. It must accept a path as well, for
   example by resolving it against a dummy base.
-- Browsers register under the path they connect with. Apache must forward the
+- Browsers register under the path they connect with. nginx must forward the
   WebSocket path unchanged (`ProxyPass /derbynet/ws ws://127.0.0.1:8010/derbynet/ws`),
   so it matches the path PHP sends.
 
@@ -550,7 +550,7 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
   tune against picture quality and clip size.
 - The recorder writes `_websocket_url` and `_ws_trigger_port` itself, and
   `_websocket_url` becomes a same-origin path.
-- Apache forwards the WebSocket path, so no extra port is exposed.
+- nginx forwards the WebSocket path, so no extra port is exposed.
 - A new `video.php` for serving clips, with HTTP Range support.
 - A free-space check on the clip directory.
 - The first build is same-machine only, and writes settings straight into the
@@ -605,5 +605,5 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 - Exposure and light: the shortest exposure that gives a usable picture under
   the LED panel at the finish line, and whether cars look sharp at that
   exposure.
-- Load during a real race: recorder + Apache + timer + mirror agent together
+- Load during a real race: recorder + nginx + timer + mirror agent together
   on the J1800, while displays fetch clips.
