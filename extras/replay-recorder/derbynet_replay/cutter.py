@@ -61,7 +61,7 @@ def cut(segments, out) -> None:
     if not segments:
         raise CutError("no segments to cut")
     out = Path(out)
-    with tempfile.TemporaryDirectory(prefix="cut-") as t:
+    with tempfile.TemporaryDirectory(prefix="cut-", dir=Path(segments[0]).parent) as t:
         tmp = Path(t)
         staged = _stage(segments, tmp)
         listfile = tmp / "list.txt"

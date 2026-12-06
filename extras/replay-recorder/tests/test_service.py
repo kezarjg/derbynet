@@ -1,0 +1,555 @@
+"""Recorder service tests, with a fake ffmpeg, fake DerbyNet session and fake
+cutter.  Each test runs its own event loop (no pytest-asyncio here)."""
+import asyncio
+import json
+import os
+import re
+import shutil
+import sqlite3
+import time
+from pathlib import Path
+
+import pytest
+
+from derbynet_replay import config, cutter, service, raceinfo_client
+
+GiB = 1024 ** 3
+REPO = Path(__file__).resolve().parents[3]
+
+
+# ------------------------------------------------------------------ fakes ---
+
+class FakeProc:
+    """Writes a segment every 0.1 s into the segment directory until stopped."""
+
+    def __init__(self, seg_pattern, mode):
+        self.pattern = seg_pattern
+        self.returncode = None
+        self.stdout = None
+        self.stderr = None
+        self._done = asyncio.Event()
+        if mode == "exit":
+            self.returncode = 1
+            self._done.set()
+        else:
+            self._task = asyncio.get_running_loop().create_task(self._write())
+
+    async def _write(self):
+        n = 0
+        while not self._done.is_set():
+            Path(self.pattern % n).write_bytes(b"x" * 100)
+            n += 1
+            try:
+                await asyncio.wait_for(self._done.wait(), 0.1)
+            except asyncio.TimeoutError:
+                pass
+
+    def exit(self, code=1):
+        if self.returncode is None:
+            self.returncode = code
+        self._done.set()
+
+    def terminate(self):
+        self.exit(-15)
+
+    def kill(self):
+        self.exit(-9)
+
+    async def wait(self):
+        await self._done.wait()
+        return self.returncode
+
+
+class FakeFfmpeg:
+    def __init__(self):
+        self.modes = []          # per spawn: "run" or "exit"; default "run"
+        self.procs = []
+        self.argvs = []
+        self.files_at_spawn = []
+
+    async def spawn(self, argv):
+        pattern = argv[-1]
+        self.files_at_spawn.append(sorted(os.listdir(os.path.dirname(pattern))))
+        mode = self.modes.pop(0) if self.modes else "run"
+        p = FakeProc(pattern, mode)
+        self.argvs.append(argv)
+        self.procs.append(p)
+        return p
+
+
+class FakeSession:
+    def __init__(self, record_after_ms=200):
+        self.record_after_ms = record_after_ms
+        self.logins = 0
+        self.reports = []
+        self.announced = []
+        self.sent = True
+
+    def login(self):
+        self.logins += 1
+
+    def report(self, report):
+        self.reports.append(json.loads(json.dumps(report)))
+        return {"record_after_ms": self.record_after_ms, "skipback_ms": 4000,
+                "preview_wanted": False}
+
+    def announce(self, file, heat, fps, duration_ms):
+        self.announced.append({"file": file, "heat": heat, "fps": fps,
+                               "duration_ms": duration_ms})
+        return {"sent": self.sent, "url": "video.php/" + file}
+
+
+class FakeRaceInfo:
+    def __init__(self, video_dir):
+        self.values = {"video-directory": str(video_dir)}
+        self.sets = []
+
+    def get(self, key):
+        return self.values.get(key)
+
+    def set(self, key, value):
+        self.sets.append((key, value))
+        self.values[key] = value
+
+
+class FakeCutter:
+    def __init__(self):
+        self.cuts = []
+        self.halves = []
+        self.half_fails = False
+
+    def cut(self, segments, out):
+        segments = list(segments)
+        assert segments, "cut called with no segments"
+        for s in segments:
+            assert Path(s).exists()
+        self.cuts.append((segments, Path(out)))
+        Path(out).write_bytes(b"clip")
+
+    def half_rate(self, clip):
+        clip = Path(clip)
+        if self.half_fails:
+            raise cutter.CutError("boom")
+        out = clip.with_name(clip.stem + "_60fps.mp4")
+        out.write_bytes(b"half")
+        self.halves.append(out)
+        return out
+
+
+class Gate:
+    """A backoff sleep the test releases one step at a time."""
+
+    def __init__(self, auto=False):
+        self.delays = []
+        self.auto = auto
+        self._sem = asyncio.Semaphore(0)
+
+    async def sleep(self, d):
+        self.delays.append(d)
+        if self.auto:
+            await asyncio.sleep(0.01)
+        else:
+            await self._sem.acquire()
+
+    def release(self):
+        self._sem.release()
+
+
+class Env:
+    def __init__(self, tmp, disk_free=100 * GiB, record_after_ms=200, backoff_auto=True,
+                 raceinfo=None, cfg_extra=None, source=None):
+        self.tmp = Path(tmp)
+        self.videos = self.tmp / "videos"
+        self.videos.mkdir(parents=True)
+        (self.tmp / "config").mkdir()
+        (self.tmp / "config" / "config-database.inc").write_text(
+            "<?php $db = new PDO('sqlite:/nowhere'); ?>\n")
+        self.cfg = config.Config(state_dir=str(self.tmp / "state"),
+                                 shm_dir=str(self.tmp / "shm"),
+                                 website_dir=str(self.tmp / "website"),
+                                 config_dir=str(self.tmp / "config"))
+        for k, v in (cfg_extra or {}).items():
+            setattr(self.cfg, k, v)
+        settings = {"source": source or {"kind": "test"}, "encoder": "software"}
+        self.saved = settings
+        os.makedirs(self.cfg.state_dir)
+        (Path(self.cfg.state_dir) / "camera.json").write_text(json.dumps(settings))
+        self.ff = FakeFfmpeg()
+        self.session = FakeSession(record_after_ms)
+        self.raceinfo = raceinfo or FakeRaceInfo(self.videos)
+        self.cutter = FakeCutter()
+        self.free = disk_free
+        self.controls = []
+        self.gate = Gate(auto=backoff_auto)
+        self.rec = service.Recorder(
+            self.cfg, session=self.session, raceinfo=self.raceinfo,
+            spawn=self.ff.spawn, cut=self.cutter.cut, half_rate=self.cutter.half_rate,
+            disk_free=lambda p: self.free,
+            apply_controls=lambda dev, s: self.controls.append((dev, dict(s))) or True,
+            probe_camera=lambda s: ([], [], {}),
+            backoff_sleep=self.gate.sleep, ws_url=None,
+            scan_interval=0.05, report_interval=0.1, event_interval=0.1)
+
+
+def run(coro):
+    return asyncio.run(asyncio.wait_for(coro, 30))
+
+
+async def started(env):
+    task = asyncio.get_running_loop().create_task(env.rec.run())
+    await until(lambda: env.rec.healthy, what="ffmpeg healthy")
+    await until(lambda: env.rec.video_dir is not None, what="video dir known")
+    await until(lambda: env.session.reports, what="first report")
+    return task
+
+
+async def stop(env, task):
+    env.rec.stop()
+    await asyncio.wait_for(task, 5)
+
+
+async def until(pred, timeout=5.0, what="condition"):
+    end = time.monotonic() + timeout
+    while not pred():
+        if time.monotonic() > end:
+            raise AssertionError("timed out waiting for " + what)
+        await asyncio.sleep(0.02)
+
+
+def cmd(text, trusted=True):
+    return {"url": "/derbynet/ws", "topic": "replay-commands", "type": "replay-cmd",
+            "cmd": text, "trusted": trusted}
+
+
+def control(settings, save=0, trusted=True):
+    return {"url": "/derbynet/ws", "topic": "replay-recorder-control", "type": "settings",
+            "settings": settings, "save": save, "trusted": trusted}
+
+
+# ------------------------------------------------------------------ tests ---
+
+def test_race_starts_then_replay_cuts_task6_window(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        await env.rec.handle_message(cmd("START Lions_Round1_Heat01"))
+        t0 = time.monotonic()
+        await env.rec.handle_message(cmd("RACE_STARTS 4000 2 50"))
+        await asyncio.sleep(0.5)
+        t1 = time.monotonic()
+        await env.rec.handle_message(cmd("REPLAY 4000 2 50"))
+        # DerbyNet sends CANCEL and the next START right after REPLAY.
+        await env.rec.handle_message(cmd("CANCEL"))
+        await env.rec.handle_message(cmd("START Lions_Round1_Heat02"))
+        await env.rec.idle()
+        assert len(env.cutter.cuts) == 1
+        assert len(env.session.announced) == 1
+        w = env.rec.last_window
+        assert abs(w["race_start"] - t0) < 0.05 and abs(w["replay_at"] - t1) < 0.05
+        start, end = cutter.window(w["race_start"], w["replay_at"], 4000, 200, 30)
+        assert w["start"] == start
+        assert w["end"] == pytest.approx(end + env.rec.scan_interval)
+        segs, out = env.cutter.cuts[0]
+        assert out.parent == env.videos
+        assert re.fullmatch(r"Lions_Round1_Heat01_\d{8}-\d{6}\.mp4", out.name)
+        a = env.session.announced[0]
+        assert a["file"] == out.name and a["heat"] == "Lions_Round1_Heat01"
+        assert a["fps"] == 120
+        assert (env.videos / (out.stem + "_60fps.mp4")).exists()
+        await stop(env, task)
+    run(go())
+
+
+def test_cancel_between_race_starts_and_replay_means_no_cut(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        await env.rec.handle_message(cmd("START H1"))
+        await env.rec.handle_message(cmd("RACE_STARTS 4000 2 50"))
+        await env.rec.handle_message(cmd("CANCEL"))
+        await env.rec.handle_message(cmd("REPLAY 4000 2 50"))
+        await env.rec.idle()
+        await asyncio.sleep(0.4)
+        assert env.cutter.cuts == [] and env.session.announced == []
+        await stop(env, task)
+    run(go())
+
+
+def test_replay_without_race_starts_uses_skipback(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        await env.rec.handle_message(cmd("START H1"))
+        await env.rec.handle_message(cmd("REPLAY 1500 2 50"))
+        await env.rec.idle()
+        w = env.rec.last_window
+        assert w["race_start"] is None
+        assert w["start"] == pytest.approx(w["replay_at"] - 1.5)
+        assert len(env.session.announced) == 1
+        await stop(env, task)
+    run(go())
+
+
+def test_rerun_after_cancel_cuts_from_new_start(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        await env.rec.handle_message(cmd("START H1"))
+        await env.rec.handle_message(cmd("RACE_STARTS 4000 2 50"))
+        await asyncio.sleep(0.3)
+        await env.rec.handle_message(cmd("CANCEL"))
+        await env.rec.handle_message(cmd("START H1"))
+        t0 = time.monotonic()
+        await env.rec.handle_message(cmd("RACE_STARTS 4000 2 50"))
+        await env.rec.handle_message(cmd("REPLAY 4000 2 50"))
+        await env.rec.idle()
+        assert abs(env.rec.last_window["race_start"] - t0) < 0.05
+        assert len(env.cutter.cuts) == 1
+        await stop(env, task)
+    run(go())
+
+
+def test_untrusted_messages_are_ignored(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        gain = env.rec.settings["gain"]
+        await env.rec.handle_message(control({"gain": gain + 7}, save=1, trusted=False))
+        msg = control({"gain": gain + 7})
+        del msg["trusted"]
+        await env.rec.handle_message(msg)
+        await env.rec.handle_message(dict(control({"gain": gain + 7}), trusted="true"))
+        await env.rec.handle_message(cmd("TEST 2000 2 50", trusted=False))
+        await env.rec.handle_message({"type": "offer", "sdp": "x"})   # signaling, no topic
+        await env.rec.idle()
+        assert env.rec.settings["gain"] == gain
+        assert env.controls == []
+        assert json.loads((Path(env.cfg.state_dir) / "camera.json").read_text()) == \
+            {"source": {"kind": "test"}, "encoder": "software"}
+        assert env.cutter.cuts == []
+        await stop(env, task)
+    run(go())
+
+
+def test_trusted_settings_apply_controls_restart_and_save(tmp_path):
+    async def go():
+        dev = tmp_path / "usb-Global_Shutter_Camera-video-index0"   # stands in for the camera
+        dev.write_text("")
+        env = Env(tmp_path / "env", source={"kind": "usb", "device": str(dev)})
+        task = await started(env)
+        # Controls are set at every camera open.
+        assert len(env.controls) == 1 and env.controls[0][0] == str(dev)
+        assert env.controls[0][1]["mains_hz"] == 60
+        gain = env.rec.settings["gain"]
+        await env.rec.handle_message(control({"gain": gain + 7, "exposure": 15}))
+        assert env.rec.settings["gain"] == gain + 7
+        assert len(env.controls) == 2 and env.controls[-1][1]["gain"] == gain + 7
+        assert env.controls[-1][1]["exposure"] == 15
+        assert len(env.ff.procs) == 1            # control change: no restart
+        assert json.loads((Path(env.cfg.state_dir) / "camera.json").read_text()) == \
+            env.saved                            # save=0
+        await env.rec.handle_message(control({"width": 640, "height": 360}, save=1))
+        await until(lambda: len(env.ff.procs) == 2 and env.rec.healthy, what="restart")
+        assert "-video_size 640x360" in " ".join(env.ff.argvs[-1])
+        assert len(env.controls) == 3            # reapplied at the reopen
+        saved = json.loads((Path(env.cfg.state_dir) / "camera.json").read_text())
+        assert saved["width"] == 640 and saved["gain"] == gain + 7
+        assert env.ff.files_at_spawn[-1] == []   # buffer reset at restart
+        await env.rec.handle_message({"topic": "replay-recorder-control", "type": "rescan",
+                                      "trusted": True})
+        await stop(env, task)
+    run(go())
+
+
+def test_ffmpeg_exit_backoff_trouble_and_recovery(tmp_path):
+    async def go():
+        env = Env(tmp_path, backoff_auto=False)
+        task = await started(env)
+        assert env.rec.state() == ("ok", "")
+        env.ff.modes = ["exit", "exit", "run"]
+        env.ff.procs[-1].exit(1)                 # camera unplugged
+        await until(lambda: env.gate.delays == [1], what="first backoff")
+        assert env.rec.state() == ("trouble", "ffmpeg restarting")
+        n = len(env.session.reports)
+        await until(lambda: len(env.session.reports) > n + 1, what="report")
+        assert env.session.reports[-1]["state"] == "trouble"
+        assert env.session.reports[-1]["trouble"] == "ffmpeg restarting"
+        await env.rec.handle_message(cmd("START H1"))
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        await asyncio.sleep(0.3)
+        assert env.cutter.cuts == [] and env.session.announced == []
+        env.gate.release()
+        await until(lambda: env.gate.delays == [1, 2], what="second backoff")
+        env.gate.release()
+        await until(lambda: env.gate.delays == [1, 2, 4], what="third backoff")
+        env.gate.release()
+        await until(lambda: env.rec.healthy, what="recovery")
+        assert env.rec.state() == ("ok", "")
+        assert all(f == [] for f in env.ff.files_at_spawn)   # reset() every start
+        await until(lambda: env.session.reports[-1]["state"] == "ok", what="ok report")
+        # A successful restart resets the backoff.
+        env.ff.procs[-1].exit(1)
+        await until(lambda: len(env.gate.delays) == 4, what="backoff after recovery")
+        assert env.gate.delays[-1] == 1
+        env.gate.release()
+        await until(lambda: env.rec.healthy, what="second recovery")
+        await stop(env, task)
+    run(go())
+
+
+def test_backoff_caps_at_30():
+    b = service.Backoff()
+    assert [b.next() for _ in range(8)] == [1, 2, 4, 8, 16, 30, 30, 30]
+    b.reset()
+    assert b.next() == 1
+
+
+def test_low_disk_reports_trouble_and_writes_no_clip(tmp_path):
+    async def go():
+        env = Env(tmp_path, disk_free=1 * GiB)
+        task = await started(env)
+        await until(lambda: env.session.reports[-1]["trouble"] == "disk below 2 GiB",
+                    what="disk trouble")
+        assert env.session.reports[-1]["state"] == "trouble"
+        assert env.session.reports[-1]["free_bytes"] == 1 * GiB
+        await env.rec.handle_message(cmd("START H1"))
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert env.cutter.cuts == [] and env.session.announced == []
+        assert list(env.videos.iterdir()) == []
+        env.free = 2 * GiB          # exactly the threshold is enough
+        await until(lambda: env.session.reports[-1]["state"] == "ok", what="ok")
+        await stop(env, task)
+    run(go())
+
+
+def test_half_rate_failure_still_announces_and_reports_cut_failed(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        env.cutter.half_fails = True
+        env.session.sent = False      # replay state not connected: logged only
+        task = await started(env)
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert len(env.session.announced) == 1
+        assert env.rec.state() == ("trouble", "cut failed")
+        await until(lambda: env.session.reports[-1]["trouble"] == "cut failed", what="report")
+        await stop(env, task)
+    run(go())
+
+
+def test_test_command_names_clip_test(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        await asyncio.sleep(0.3)
+        await env.rec.handle_message(cmd("TEST 2000 2 50"))
+        await env.rec.idle()
+        assert len(env.cutter.cuts) == 1
+        name = env.cutter.cuts[0][1].name
+        assert re.fullmatch(r"test_\d{8}-\d{6}\.mp4", name)
+        w = env.rec.last_window
+        assert w["end"] == pytest.approx(w["replay_at"] + env.rec.scan_interval)
+        assert w["start"] == pytest.approx(w["replay_at"] - 2.0)
+        await stop(env, task)
+    run(go())
+
+
+def test_clip_names():
+    assert service.sanitize_heat("Lions & Tigers_Round1_Heat01") == "Lions__Tigers_Round1_Heat01"
+    assert service.sanitize_heat("../../etc") == "etc"
+    assert service.sanitize_heat("") == "heat"
+    assert service.sanitize_heat(None) == "heat"
+    assert service.sanitize_heat("!!!") == "heat"
+    assert len(service.sanitize_heat("x" * 100)) == 60
+
+
+def test_event_keys_written_on_start_and_on_change(tmp_path):
+    async def go():
+        env = Env(tmp_path, cfg_extra={"ws_trigger": "8792:127.0.0.1"})
+        task = await started(env)
+        await until(lambda: len(env.raceinfo.sets) >= 3, what="keys")
+        assert dict(env.raceinfo.sets) == {"_websocket_url": "/derbynet/ws",
+                                           "_ws_trigger_port": "8792:127.0.0.1",
+                                           "replay-clip-mode": "1"}
+        await asyncio.sleep(0.3)
+        assert len(env.raceinfo.sets) == 3       # unchanged file: no rewrite
+        (Path(env.cfg.config_dir) / "config-database.inc").write_text(
+            "<?php $db = new PDO('sqlite:/elsewhere'); ?>\n")
+        await until(lambda: len(env.raceinfo.sets) == 6, what="rewrite")
+        await stop(env, task)
+    run(go())
+
+
+# --------------------------------------------- RF 3, with real raceinfo.php ---
+
+def make_db(path, video_dir):
+    c = sqlite3.connect(path)
+    c.execute("CREATE TABLE RaceInfo (raceinfoid INTEGER PRIMARY KEY, ItemKey VARCHAR(20), "
+              "ItemValue VARCHAR(200))")
+    c.execute("INSERT INTO RaceInfo(ItemKey, ItemValue) VALUES('video-directory', ?)",
+              (str(video_dir),))
+    c.commit()
+    c.close()
+
+
+def raceinfo_rows(path):
+    c = sqlite3.connect(path)
+    rows = dict(c.execute("SELECT ItemKey, ItemValue FROM RaceInfo"))
+    c.close()
+    return rows
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no php")
+def test_event_switch_rewrites_keys_in_new_database_and_moves_clips(tmp_path):
+    async def go():
+        a, b = tmp_path / "a", tmp_path / "b"
+        a.mkdir()
+        b.mkdir()
+        make_db(tmp_path / "a.sqlite3", a)
+        make_db(tmp_path / "b.sqlite3", b)
+        confdir = tmp_path / "conf"
+        confdir.mkdir()
+        conf = confdir / "config-database.inc"
+        conf.write_text("<?php\n$db = new PDO('sqlite:%s');\n?>\n" % (tmp_path / "a.sqlite3"))
+        ri = raceinfo_client.RaceInfo(str(REPO / "website"), config_dir=str(confdir))
+        env = Env(tmp_path / "env", raceinfo=ri,
+                  cfg_extra={"config_dir": str(confdir), "ws_trigger": "8020:127.0.0.1"})
+        # Env made its own config dir; point the recorder at ours.
+        env.rec.cfg.config_dir = str(confdir)
+        task = await started(env)
+        keys = {"_websocket_url": "/derbynet/ws", "_ws_trigger_port": "8020:127.0.0.1",
+                "replay-clip-mode": "1"}
+        await until(lambda: all(raceinfo_rows(tmp_path / "a.sqlite3").get(k) == v
+                                for k, v in keys.items()), what="keys in a")
+        assert str(env.rec.video_dir) == str(a)
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert len(list(a.glob("*.mp4"))) == 2      # clip and its 60 fps copy
+        conf.write_text("<?php\n$db = new PDO('sqlite:%s');\n?>\n" % (tmp_path / "b.sqlite3"))
+        await until(lambda: all(raceinfo_rows(tmp_path / "b.sqlite3").get(k) == v
+                                for k, v in keys.items()), what="keys in b")
+        await until(lambda: str(env.rec.video_dir) == str(b), what="video dir b")
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert len(list(b.glob("*.mp4"))) == 2
+        assert len(list(a.glob("*.mp4"))) == 2
+        await stop(env, task)
+    run(go())
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no php")
+def test_raceinfo_php_get_set(tmp_path):
+    make_db(tmp_path / "d.sqlite3", "/v")
+    (tmp_path / "config-database.inc").write_text(
+        "<?php\n$db = new PDO('sqlite:%s');\n?>\n" % (tmp_path / "d.sqlite3"))
+    ri = raceinfo_client.RaceInfo(str(REPO / "website"), config_dir=str(tmp_path))
+    assert ri.get("video-directory") == "/v"
+    assert ri.get("missing-key") is None
+    ri.set("replay-clip-mode", "1")
+    ri.set("replay-clip-mode", "0")
+    assert raceinfo_rows(tmp_path / "d.sqlite3")["replay-clip-mode"] == "0"
+    (tmp_path / "config-database.inc").write_text("<?php ?>\n")
+    with pytest.raises(raceinfo_client.RaceInfoError):
+        ri.get("video-directory")

@@ -13,6 +13,10 @@ class Config:
     website_dir: str = "/var/www/html/derbynet"
     state_dir: str = "/var/lib/derbynet-replay"
     shm_dir: str = "/dev/shm/derbynet-replay"
+    config_dir: str = ""          # DerbyNet's config dir; "" = <website_dir>/local
+    ws_url: str = "ws://127.0.0.1:8010/derbynet/ws"
+    ws_trigger: str = "8020:127.0.0.1"   # written to RaceInfo _ws_trigger_port
+    php: str = "php"
 
 
 def load(path: str = DEFAULT_PATH) -> Config:

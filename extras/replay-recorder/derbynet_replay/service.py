@@ -1,0 +1,770 @@
+"""The recorder service: one asyncio loop that
+
+- supervises the capture ffmpeg (restart with backoff), filling the segment
+  buffer, and tracks its frame rate;
+- listens on the WebSocket server for replay commands and (trusted) settings;
+- cuts a clip per heat plus its 60 fps copy and announces it to DerbyNet;
+- reports status to DerbyNet every 2 s;
+- follows event-database switches, writing its RaceInfo keys into each event;
+- checks free space in the clip directory.
+
+Blocking work (cuts, HTTP, php, v4l2-ctl) runs in threads, so WebSocket
+handling and the report never stall.  All times are on the monotonic clock."""
+import argparse
+import asyncio
+import collections
+import ctypes
+import datetime
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+from . import buffer, camera, config, cutter, pipeline, raceinfo_client, server
+
+log = logging.getLogger("derbynet-replay")
+
+CMD_TOPIC = "replay-commands"
+CONTROL_TOPIC = "replay-recorder-control"
+SUBSCRIBER = "replay-recorder"
+
+SCAN_INTERVAL = 0.25
+REPORT_INTERVAL = 2.0
+EVENT_INTERVAL = 5.0
+LOW_DISK_BYTES = 2 * 1024 ** 3
+LOW_FPS = 110            # at 120 fps; scaled for other modes
+LOW_FPS_SECONDS = 10
+PROGRESS_STALE = 3.0     # no ffmpeg progress for this long counts as 0 fps
+CLOSE_WAIT = 3.0         # longest wait past the window end for its segment to close
+CUT_FAILED_SECONDS = 30  # how long a failed cut stays reported
+BACKOFF_MAX = 30
+NICENESS = 5
+DEFAULT_RECORD_AFTER_MS = 1000
+DEFAULT_SKIPBACK_MS = 4000
+
+RESTART_KEYS = {"source", "width", "height", "fps", "encoder", "buffer_seconds"}
+CONTROL_KEYS = {"exposure", "gain", "white_balance", "mains_hz"}
+
+
+def sanitize_heat(name) -> str:
+    """A heat name from START, reduced to [A-Za-z0-9_-] (spaces become _), at
+    most 60 characters; 'heat' if nothing is left."""
+    s = re.sub(r"[^A-Za-z0-9_-]", "", str(name or "").replace(" ", "_"))[:60]
+    return s or "heat"
+
+
+def clip_name(heat, test=False, when=None) -> str:
+    stamp = (when or datetime.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    return "%s_%s.mp4" % ("test" if test else sanitize_heat(heat), stamp)
+
+
+class Backoff:
+    """Restart delays 1, 2, 4 ... capped at 30 s."""
+
+    def __init__(self, cap=BACKOFF_MAX):
+        self.cap = cap
+        self.delay = 1
+
+    def next(self) -> int:
+        d = self.delay
+        self.delay = min(self.delay * 2, self.cap)
+        return min(d, self.cap)
+
+    def reset(self) -> None:
+        self.delay = 1
+
+
+class FpsMeter:
+    """Frame rate from ffmpeg's -progress frame counts over the last ~2 s."""
+
+    def __init__(self):
+        self.samples = collections.deque()
+        self.low_since = None
+
+    def reset(self):
+        self.samples.clear()
+        self.low_since = None
+
+    def feed(self, frame: int, t: float, threshold: float) -> None:
+        self.samples.append((t, frame))
+        while len(self.samples) > 2 and t - self.samples[1][0] >= 2.0:
+            self.samples.popleft()
+        fps = self.fps(t)
+        if fps is not None and fps < threshold:
+            if self.low_since is None:
+                self.low_since = t
+        elif fps is not None:
+            self.low_since = None
+
+    def fps(self, now: float):
+        if not self.samples:
+            return None
+        t1, f1 = self.samples[-1]
+        if now - t1 > PROGRESS_STALE:
+            return 0.0
+        t0, f0 = self.samples[0]
+        if t1 - t0 < 0.5:
+            return None
+        return (f1 - f0) / (t1 - t0)
+
+    def low_for(self, now: float) -> float:
+        """Seconds the rate has been below threshold (stalled counts too)."""
+        if self.samples and now - self.samples[-1][0] > PROGRESS_STALE:
+            since = self.low_since if self.low_since is not None else self.samples[-1][0]
+            return now - since
+        return 0.0 if self.low_since is None else now - self.low_since
+
+
+def _child_setup():  # runs in the forked child, before exec
+    try:
+        os.nice(NICENESS)
+    except OSError:
+        pass
+    try:  # die with the recorder (PR_SET_PDEATHSIG)
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+    except (OSError, AttributeError):
+        pass
+
+
+async def spawn_process(argv):
+    return await asyncio.create_subprocess_exec(
+        *argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, preexec_fn=_child_setup)
+
+
+def probe_camera(settings):
+    """(cameras, formats, controls) for the report.  Blocking (v4l2-ctl)."""
+    cams = [{"id": c["device"], "name": c["name"], "kind": "usb"} for c in camera.list_usb()]
+    fmts, ctrls = [], {}
+    src = settings.get("source", {})
+    dev = src.get("device")
+    if src.get("kind", "usb") == "usb" and dev and os.path.exists(dev):
+        try:
+            fmts = camera.formats(dev)
+            ctrls = camera.controls(dev)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.warning("cannot read camera formats/controls: %s", e)
+    return cams, fmts, ctrls
+
+
+def disk_free(path) -> int:
+    return shutil.disk_usage(str(path)).free
+
+
+def _valid_setting(key, value, default) -> bool:
+    if key == "white_balance":
+        return value == "auto" or (isinstance(value, int) and not isinstance(value, bool))
+    if key == "encoder":
+        return value in ("vaapi", "software", "copy")
+    if key == "source":
+        return (isinstance(value, dict) and value.get("kind", "usb") in ("usb", "test", "rtsp")
+                and all(isinstance(v, (str, int)) for v in value.values()))
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    return isinstance(value, type(default))
+
+
+class _Throttle:
+    """Logs a repeating failure at most once a minute."""
+
+    def __init__(self):
+        self.last = {}
+
+    def warn(self, key, msg, *args):
+        now = time.monotonic()
+        if now - self.last.get(key, -1e9) >= 60:
+            self.last[key] = now
+            log.warning(msg, *args)
+
+    def clear(self, key):
+        self.last.pop(key, None)
+
+
+class Recorder:
+    def __init__(self, cfg: config.Config, *, session, raceinfo, spawn=spawn_process,
+                 cut=cutter.cut, half_rate=cutter.half_rate, disk_free=disk_free,
+                 apply_controls=camera.apply_controls, probe_camera=probe_camera,
+                 backoff_sleep=asyncio.sleep, ws_url="default", clock=time.monotonic,
+                 scan_interval=SCAN_INTERVAL, report_interval=REPORT_INTERVAL,
+                 event_interval=EVENT_INTERVAL):
+        self.cfg = cfg
+        self.session = session
+        self.raceinfo = raceinfo
+        self.spawn = spawn
+        self.cut = cut
+        self.half_rate = half_rate
+        self.disk_free = disk_free
+        self.apply_controls = apply_controls
+        self.probe_camera = probe_camera
+        self.backoff_sleep = backoff_sleep
+        self.ws_url = cfg.ws_url if ws_url == "default" else ws_url
+        self.clock = clock
+        self.scan_interval = scan_interval
+        self.report_interval = report_interval
+        self.event_interval = event_interval
+
+        self.settings = camera.load_settings(cfg.state_dir)
+        self.seg_dir = Path(cfg.shm_dir) / "segments"
+        self.status_path = Path(cfg.shm_dir) / "status.json"
+        self.index = buffer.SegmentIndex(self.seg_dir, self.settings["buffer_seconds"])
+        self.backoff = Backoff()
+        self.fps_meter = FpsMeter()
+        self.proc = None
+        self.healthy = False
+        self.camera_missing = False
+
+        # Heat state, from the replay commands.
+        self.heat = None
+        self.race_start = None
+        self.armed = True
+
+        # From DerbyNet.
+        self.record_after_ms = DEFAULT_RECORD_AFTER_MS
+        self.skipback_ms = DEFAULT_SKIPBACK_MS
+        self.video_dir = None
+        self.free_bytes = None
+        self.logged_in = False
+        self._event_sig = None
+
+        self.cameras, self.formats, self.controls = [], [], {}
+        self.cut_failed_at = None
+        self.last_window = None
+        self.last_clip = None
+        self.last_report = None
+        self.pending = set()
+        self._stop = asyncio.Event()
+        self._restart = asyncio.Event()
+        self._report_lock = asyncio.Lock()
+        self._throttle = _Throttle()
+
+    # ------------------------------------------------------------ status ---
+
+    def fps_threshold(self) -> float:
+        return LOW_FPS * float(self.settings.get("fps", 120)) / 120.0
+
+    def state(self):
+        """("ok", "") or ("trouble", text)."""
+        now = self.clock()
+        if not self.healthy:
+            return ("trouble", "camera missing" if self.camera_missing else "ffmpeg restarting")
+        if self.free_bytes is not None and self.free_bytes < LOW_DISK_BYTES:
+            return ("trouble", "disk below 2 GiB")
+        if self.fps_meter.low_for(now) >= LOW_FPS_SECONDS:
+            return ("trouble", "low frame rate %d" % round(self.fps_meter.fps(now) or 0))
+        if self.cut_failed_at is not None and now - self.cut_failed_at < CUT_FAILED_SECONDS:
+            return ("trouble", "cut failed")
+        return ("ok", "")
+
+    def build_report(self) -> dict:
+        state, trouble = self.state()
+        fps = self.fps_meter.fps(self.clock())
+        return {"state": state, "trouble": trouble,
+                "fps": None if fps is None else round(fps, 1),
+                "free_bytes": self.free_bytes,
+                "cameras": self.cameras, "formats": self.formats, "controls": self.controls,
+                "settings": self.settings, "preview": False,
+                "video_directory": None if self.video_dir is None else str(self.video_dir),
+                "last_clip": self.last_clip}
+
+    # -------------------------------------------------------------- main ---
+
+    def stop(self):
+        self._stop.set()
+
+    async def idle(self):
+        """Waits until no clip is being cut or announced (for tests)."""
+        while self.pending:
+            await asyncio.gather(*list(self.pending), return_exceptions=True)
+
+    async def run(self):
+        os.makedirs(self.seg_dir, exist_ok=True)
+        loops = [self._supervise(), self._scan_loop(), self._report_loop(), self._event_loop()]
+        if self.ws_url:
+            loops.append(self._ws_loop())
+        tasks = [asyncio.get_running_loop().create_task(c) for c in loops]
+        try:
+            await self._stop.wait()
+        finally:
+            for t in tasks + list(self.pending):
+                t.cancel()
+            await asyncio.gather(*tasks, *self.pending, return_exceptions=True)
+            if self.proc is not None:
+                await self._terminate(self.proc)
+
+    # ---------------------------------------------------------- ffmpeg ---
+
+    def request_restart(self):
+        self._restart.set()
+
+    async def _sleep_or_restart(self, delay):
+        """Backoff sleep, cut short by a settings change."""
+        sleeper = asyncio.ensure_future(self.backoff_sleep(delay))
+        waiter = asyncio.ensure_future(self._restart.wait())
+        try:
+            await asyncio.wait({sleeper, waiter}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            sleeper.cancel()
+            waiter.cancel()
+        self._restart.clear()
+
+    async def _terminate(self, proc):
+        if proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), 5)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+
+    async def _supervise(self):
+        while True:
+            self.healthy = False
+            try:
+                restarted = await self._run_ffmpeg_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("ffmpeg supervisor")
+                restarted = False
+            self.healthy = False
+            if not restarted:
+                await self._sleep_or_restart(self.backoff.next())
+
+    async def _run_ffmpeg_once(self) -> bool:
+        """Starts ffmpeg and waits for it to exit.  True if it was stopped for
+        a settings change (restart at once), False if it failed (back off)."""
+        self._restart.clear()
+        settings = json.loads(json.dumps(self.settings))
+        src = settings["source"]
+        usb = src.get("kind", "usb") == "usb"
+        if usb and not os.path.exists(src.get("device", "")):
+            if not self.camera_missing:
+                log.warning("camera missing: %s", src.get("device"))
+            self.camera_missing = True
+            return False
+        self.camera_missing = False
+        self.index = buffer.SegmentIndex(self.seg_dir, settings["buffer_seconds"])
+        os.makedirs(self.seg_dir, exist_ok=True)
+        await asyncio.to_thread(self.index.reset)
+        if usb:  # every camera open: 60 Hz, manual exposure, gain, white balance
+            if not await asyncio.to_thread(self.apply_controls, src["device"], settings):
+                log.warning("could not set camera controls on %s", src["device"])
+        argv = (["ffmpeg", "-nostdin", "-progress", "pipe:1", "-nostats"]
+                + pipeline.ffmpeg_args(settings, self.seg_dir))
+        try:
+            proc = await self.spawn(argv)
+        except OSError as e:
+            log.error("cannot start ffmpeg: %s", e)
+            return False
+        self.proc = proc
+        self.fps_meter.reset()
+        log.info("ffmpeg started (pid %s)", getattr(proc, "pid", "?"))
+        readers = []
+        stderr_tail = collections.deque(maxlen=20)
+        if getattr(proc, "stdout", None) is not None:
+            readers.append(asyncio.ensure_future(self._read_progress(proc.stdout)))
+        if getattr(proc, "stderr", None) is not None:
+            readers.append(asyncio.ensure_future(self._read_stderr(proc.stderr, stderr_tail)))
+        exit_wait = asyncio.ensure_future(proc.wait())
+        restart_wait = asyncio.ensure_future(self._restart.wait())
+        try:
+            await asyncio.wait({exit_wait, restart_wait}, return_when=asyncio.FIRST_COMPLETED)
+            restarting = restart_wait.done() and not exit_wait.done()
+            self.healthy = False
+            if restarting:
+                log.info("restarting ffmpeg for new settings")
+                self._restart.clear()
+            await self._terminate(proc)
+            if not restarting:
+                log.warning("ffmpeg exited with %s%s", proc.returncode,
+                            (": " + " | ".join(stderr_tail)) if stderr_tail else "")
+            return restarting
+        finally:
+            exit_wait.cancel()
+            restart_wait.cancel()
+            if readers:
+                await asyncio.wait(readers, timeout=1)
+            for r in readers:
+                r.cancel()
+
+    async def _read_progress(self, stream):
+        frame = None
+        while True:
+            line = await stream.readline()
+            if not line:
+                return
+            k, _, v = line.decode(errors="replace").strip().partition("=")
+            if k == "frame":
+                try:
+                    frame = int(v)
+                except ValueError:
+                    pass
+            elif k == "progress" and frame is not None:
+                self.fps_meter.feed(frame, self.clock(), self.fps_threshold())
+
+    async def _read_stderr(self, stream, tail):
+        while True:
+            line = await stream.readline()
+            if not line:
+                return
+            text = line.decode(errors="replace").rstrip()
+            if text:
+                tail.append(text)
+                log.info("ffmpeg: %s", text)
+
+    async def _scan_loop(self):
+        while True:
+            try:
+                self.index.scan(self.clock())
+                proc = self.proc
+                if (not self.healthy and proc is not None and proc.returncode is None
+                        and self.index.covering(-math.inf, math.inf)):
+                    self.healthy = True
+                    self.backoff.reset()
+                    log.info("recording")
+            except Exception:
+                log.exception("segment scan")
+            await asyncio.sleep(self.scan_interval)
+
+    # -------------------------------------------------------- commands ---
+
+    async def handle_message(self, msg):
+        if not isinstance(msg, dict):
+            return
+        topic = msg.get("topic")
+        if topic not in (CMD_TOPIC, CONTROL_TOPIC):
+            return
+        if msg.get("trusted") is not True:
+            log.warning("ignoring untrusted %s message", topic)
+            return
+        if topic == CMD_TOPIC:
+            self.handle_command(msg.get("cmd"))
+        else:
+            await self.handle_control(msg)
+
+    def handle_command(self, cmd):
+        if not isinstance(cmd, str):
+            return
+        now = self.clock()
+        parts = cmd.split()
+        if not parts:
+            return
+        verb = parts[0]
+        log.info("command: %s", cmd)
+        if verb == "START":
+            self.heat = cmd.strip()[len("START"):].strip() or None
+            self.race_start = None
+            self.armed = True
+        elif verb == "RACE_STARTS":
+            self.race_start = now
+            self.armed = True
+        elif verb == "CANCEL":
+            # The heat was abandoned (or DerbyNet moved on): forget its gate time,
+            # and ignore a REPLAY until the next START or RACE_STARTS.  A REPLAY
+            # already received still gets its clip: DerbyNet sends CANCEL and
+            # the next START right after every REPLAY.
+            self.race_start = None
+            self.armed = False
+        elif verb == "REPLAY":
+            if not self.armed:
+                log.info("REPLAY after CANCEL: no clip")
+                return
+            self._start_clip(now, self.race_start, _int(parts, 1, self.skipback_ms),
+                             self.record_after_ms, self.heat, test=False)
+        elif verb == "TEST":
+            self._start_clip(now, None, _int(parts, 1, self.skipback_ms), 0, None, test=True)
+
+    def _start_clip(self, replay_at, race_start, skipback_ms, record_after_ms, heat, test):
+        if not self.healthy:
+            log.warning("replay skipped: not recording (%s)", self.state()[1])
+            return
+        if self.free_bytes is not None and self.free_bytes < LOW_DISK_BYTES:
+            log.warning("replay skipped: disk below 2 GiB")
+            return
+        t = asyncio.get_running_loop().create_task(
+            self._clip(replay_at, race_start, skipback_ms, record_after_ms, heat, test))
+        self.pending.add(t)
+        t.add_done_callback(self.pending.discard)
+
+    def _cut_failed(self, why, *args):
+        log.error("cut failed: " + why, *args)
+        self.cut_failed_at = self.clock()
+
+    async def _clip(self, replay_at, race_start, skipback_ms, record_after_ms, heat, test):
+        buf = int(self.settings["buffer_seconds"])
+        latency = int(self.settings.get("latency_ms", 0) or 0) / 1000.0
+        start, end = cutter.window(race_start, replay_at, skipback_ms, record_after_ms, buf)
+        start += latency
+        end += latency + self.scan_interval   # scan lag never truncates the clip
+        self.last_window = {"race_start": race_start, "replay_at": replay_at,
+                            "start": start, "end": end}
+        await asyncio.sleep(max(0.0, end - self.clock()))
+        # Wait for the segment holding the end to close: a newer one appears.
+        deadline = end + CLOSE_WAIT
+        while self.clock() < deadline:
+            if len(self.index.covering(end, math.inf)) >= 2:
+                break
+            if self.proc is None or self.proc.returncode is not None:
+                break
+            await asyncio.sleep(self.scan_interval / 2)
+        else:
+            log.warning("segment after the clip never appeared; cutting what there is")
+
+        video_dir = self.video_dir
+        if video_dir is None:
+            return self._cut_failed("no video-directory")
+        try:
+            free = await asyncio.to_thread(self.disk_free, video_dir)
+            self.free_bytes = free
+        except OSError as e:
+            return self._cut_failed("video-directory %s: %s", video_dir, e)
+        if free < LOW_DISK_BYTES:
+            log.warning("replay skipped: disk below 2 GiB")
+            return
+        segments = self.index.covering(start, end)
+        if not segments:
+            return self._cut_failed("no segments for the window")
+        name = clip_name(heat, test)
+        out = Path(video_dir) / name
+        n = 2
+        while out.exists():
+            out = Path(video_dir) / ("%s_%d.mp4" % (name[:-4], n))
+            n += 1
+        try:
+            await asyncio.to_thread(self.cut, segments, out)
+        except Exception as e:   # CutError, OSError...
+            return self._cut_failed("%s: %s", out.name, e)
+        try:
+            await asyncio.to_thread(self.half_rate, out)
+        except Exception as e:
+            self._cut_failed("60 fps copy of %s: %s", out.name, e)
+        self.last_clip = out.name
+        await self._announce(out.name, "test" if test else (heat or ""), int(self.settings["fps"]),
+                             int(round((end - start) * 1000)))
+
+    async def _announce(self, file, heat, fps, duration_ms):
+        # Each report marks the replay CONNECTED; without that, DerbyNet drops
+        # the PLAY_CLIP.
+        await self._report_once()
+        for attempt in (1, 2):
+            try:
+                if not self.logged_in:
+                    await asyncio.to_thread(self.session.login)
+                    self.logged_in = True
+                r = await asyncio.to_thread(self.session.announce, file, heat, fps, duration_ms)
+            except server.NotAuthorized:
+                self.logged_in = False
+                continue
+            except Exception as e:
+                log.error("announcing %s failed: %s", file, e)
+                return
+            if r.get("sent"):
+                log.info("clip %s announced: %s", file, r.get("url"))
+            else:
+                log.warning("clip %s announced, but DerbyNet's replay state wasn't connected,"
+                            " so no display was told", file)
+            return
+        log.error("announcing %s failed: not authorized", file)
+
+    async def handle_control(self, msg):
+        typ = msg.get("type")
+        try:
+            if typ == "rescan":
+                await self._probe()
+            elif typ == "settings":
+                await self._apply_settings(msg.get("settings"),
+                                           msg.get("save") in (1, "1", True))
+        except Exception:
+            log.exception("control message %s", typ)
+
+    async def _apply_settings(self, new, save):
+        if not isinstance(new, dict):
+            return
+        defaults = camera.default_settings()
+        changed = set()
+        for k, v in new.items():
+            if k not in defaults:
+                continue
+            if k == "source" and isinstance(v, dict):
+                v = dict(self.settings["source"], **v) if v.get("kind") in (
+                    None, self.settings["source"].get("kind")) else dict(v)
+            if not _valid_setting(k, v, defaults[k]):
+                log.warning("ignoring bad setting %s=%r", k, v)
+                continue
+            if self.settings.get(k) != v:
+                self.settings[k] = v
+                changed.add(k)
+        if changed:
+            log.info("settings changed: %s", ", ".join(sorted(changed)))
+        if changed & RESTART_KEYS:
+            self.request_restart()
+            if "source" in changed:
+                await self._probe()
+        elif changed & CONTROL_KEYS:
+            src = self.settings["source"]
+            if src.get("kind", "usb") == "usb":
+                if not await asyncio.to_thread(self.apply_controls, src.get("device", ""),
+                                               self.settings):
+                    log.warning("could not set camera controls")
+        if save:
+            await asyncio.to_thread(camera.save_settings, self.cfg.state_dir, self.settings)
+            log.info("settings saved")
+
+    async def _probe(self):
+        try:
+            self.cameras, self.formats, self.controls = await asyncio.to_thread(
+                self.probe_camera, self.settings)
+        except Exception as e:
+            log.warning("camera probe failed: %s", e)
+
+    async def _ws_loop(self):
+        from websockets.asyncio.client import connect
+        delay = 1
+        while True:
+            try:
+                async with connect(self.ws_url, open_timeout=5, max_size=2 ** 20) as ws:
+                    await ws.send(json.dumps({"subscriber": SUBSCRIBER,
+                                              "topics": [CMD_TOPIC, CONTROL_TOPIC]}))
+                    log.info("connected to %s", self.ws_url)
+                    self._throttle.clear("ws")
+                    delay = 1
+                    async for raw in ws:
+                        try:
+                            msg = json.loads(raw)
+                        except ValueError:
+                            continue
+                        await self.handle_message(msg)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._throttle.warn("ws", "WebSocket %s: %s", self.ws_url, e)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 10)
+
+    # ----------------------------------------------------- server, event ---
+
+    async def _report_loop(self):
+        await self._probe()
+        while True:
+            await self._report_once()
+            await asyncio.sleep(self.report_interval)
+
+    async def _report_once(self):
+        async with self._report_lock:
+            try:
+                if self.video_dir is not None:
+                    try:
+                        self.free_bytes = await asyncio.to_thread(self.disk_free, self.video_dir)
+                    except OSError:
+                        self.free_bytes = None
+                report = self.build_report()
+                self.last_report = report
+                self._write_status(report)
+                if not self.logged_in:
+                    await asyncio.to_thread(self.session.login)
+                    self.logged_in = True
+                resp = await asyncio.to_thread(self.session.report, report)
+                self._throttle.clear("report")
+            except server.NotAuthorized:
+                self.logged_in = False
+                self._throttle.warn("report", "report: not authorized; logging in again")
+                return
+            except Exception as e:
+                self._throttle.warn("report", "report failed: %s", e)
+                return
+            for key, attr in (("record_after_ms", "record_after_ms"),
+                              ("skipback_ms", "skipback_ms")):
+                v = resp.get(key) if isinstance(resp, dict) else None
+                if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                    setattr(self, attr, v)
+
+    def _write_status(self, report):
+        try:
+            tmp = self.status_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(report, indent=1))
+            os.replace(tmp, self.status_path)
+        except OSError as e:
+            self._throttle.warn("status", "cannot write %s: %s", self.status_path, e)
+
+    def raceinfo_keys(self) -> dict:
+        return {"_websocket_url": urllib.parse.urlparse(self.cfg.ws_url).path or "/derbynet/ws",
+                "_ws_trigger_port": self.cfg.ws_trigger,
+                "replay-clip-mode": "1"}
+
+    async def _event_loop(self):
+        path = raceinfo_client.config_database_path(self.cfg.website_dir, self.cfg.config_dir)
+        while True:
+            try:
+                await self._event_check(path)
+            except Exception as e:
+                self._throttle.warn("event", "event database check failed: %s", e)
+            await asyncio.sleep(self.event_interval)
+
+    async def _event_check(self, path):
+        sig = await asyncio.to_thread(raceinfo_client.event_signature, path)
+        if sig is None:
+            self._throttle.warn("nodb", "no event database (%s)", path)
+            return
+        if sig != self._event_sig:
+            for k, v in self.raceinfo_keys().items():
+                await asyncio.to_thread(self.raceinfo.set, k, v)
+            self._event_sig = sig
+            log.info("event database (re)read: RaceInfo replay keys written")
+        vd = await asyncio.to_thread(self.raceinfo.get, "video-directory")
+        new = Path(vd) if vd else None
+        if new != self.video_dir:
+            log.info("video-directory: %s", new)
+            self.video_dir = new
+
+
+def _int(parts, i, default):
+    try:
+        return max(0, int(parts[i]))
+    except (IndexError, ValueError):
+        return default
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="derbynet-replay",
+                                 description="DerbyNet replay recorder service")
+    ap.add_argument("--config", default=config.DEFAULT_PATH)
+    ap.add_argument("--status", action="store_true", help="print the last report as JSON")
+    args = ap.parse_args(argv)
+    cfg = config.load(args.config)
+    if args.status:
+        p = Path(cfg.shm_dir) / "status.json"
+        try:
+            print(json.dumps(json.loads(p.read_text()), indent=2))
+        except (OSError, ValueError) as e:
+            print("no status (is the recorder running?): %s" % e, file=sys.stderr)
+            return 1
+        return 0
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr,
+                        format="%(asctime)s %(levelname)s %(message)s")
+
+    async def go():
+        rec = Recorder(cfg,
+                       session=server.Session(cfg.server_url, cfg.timer_user, cfg.timer_password),
+                       raceinfo=raceinfo_client.RaceInfo(cfg.website_dir, cfg.config_dir, cfg.php))
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, rec.stop)
+        await rec.run()
+
+    asyncio.run(go())
+    return 0
