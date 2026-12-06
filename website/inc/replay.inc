@@ -237,8 +237,9 @@ function replay_clip_path($file) {
 // onn TV sticks can only show about 30 fps smoothly, so when the replay rate is
 // above 25 percent the 60 fps copy (<name>_60fps.mp4), if there is one, is
 // sent in place of the original.
-// Returns the url.
-function send_replay_PLAY_CLIP($file) {
+// Returns true if the command was sent or queued, false if it was dropped (e.g.,
+// no replay connected).  If $url is passed, it receives the clip url.
+function send_replay_PLAY_CLIP($file, &$url = null) {
   $num_showings = read_raceinfo('replay-num-showings', '2');
   $rate = read_raceinfo('replay-rate', '50');
   $chosen = $file;
@@ -250,8 +251,7 @@ function send_replay_PLAY_CLIP($file) {
     }
   }
   $url = 'video.php/'.rawurlencode($chosen).'?t='.time();
-  send_replay_message("PLAY_CLIP $url $num_showings $rate");
-  return $url;
+  return send_replay_message("PLAY_CLIP $url $num_showings $rate");
 }
 
 // "CANCEL  -- cancel recording\r\n"

@@ -13,7 +13,9 @@ if (have_permission(TIMER_MESSAGE_PERMISSION)) {
   if (replay_clip_path($file) === false) {
     json_failure('no-such-clip', 'No such clip in the video directory.');
   } else {
-    json_out('url', send_replay_PLAY_CLIP($file));
+    // 'sent' is false if no replay was there to receive the command.
+    json_out('sent', send_replay_PLAY_CLIP($file, $url) ? true : false);
+    json_out('url', $url);
     json_success();
   }
 } else {

@@ -89,6 +89,19 @@ cmd=$(last_cmd)
 contains "$cmd" "PLAY_CLIP video.php/a.mp4?t=" "listener received PLAY_CLIP for a.mp4"
 contains "$cmd" " 2 50" "PLAY_CLIP carries showings and rate"
 
+is "$(echo "$out" | jq -r .sent)" true "replay connected with trigger port -> sent true"
+
+# 2b. Nothing connected, no trigger port: success with url, but sent false
+setinfo _ws_trigger_port ""
+setinfo replay_state 1
+setinfo replay_last_contact 0
+out=$(act -d action=replay.clip -d file=a.mp4 -d heat=H)
+is "$(echo "$out" | jq -r .outcome.summary)" success "replay not connected: still success"
+is "$(echo "$out" | jq -r .sent)" false "replay not connected, no trigger port -> sent false"
+contains "$(echo "$out" | jq -r .url)" "video.php/a.mp4" "replay not connected: url still returned"
+setinfo _ws_trigger_port "$WS_TRIGGER_PORT:127.0.0.1"
+connect_replay
+
 # 3. Bad names
 for bad in '../x.mp4' 'sub/a.mp4' '..' 'a.mp4%00' 'nothere.mp4' 'a.txt' ''; do
     out=$(act -d action=replay.clip --data-urlencode "file=$bad")
