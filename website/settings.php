@@ -340,6 +340,10 @@ function photo_settings($purpose, $photo_dir_id, $photo_dir_value) {
         <label>Upload replay videos?</label>
       </p>
       <?php photo_settings('videos', 'video-dir', read_raceinfo('video-directory')); ?>
+      <?php require_once('inc/replay.inc');
+            if (read_recorder_report() !== null) { ?>
+      <p><a class="button_link" href="replay-setup.php">Replay camera setup</a></p>
+      <?php } ?>
     </div>
   </div>
 

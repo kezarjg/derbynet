@@ -1,0 +1,20 @@
+#replay-setup { max-width: 1100px; margin: 0 auto; padding: 10px; }
+#status-line { font-size: 1.1em; padding: 6px 0 10px; }
+#status-line span { margin-right: 14px; }
+#status-dot { color: gray; }
+#replay-setup.ok #status-dot { color: green; }
+#replay-setup.trouble #status-dot { color: red; }
+#status-trouble { color: red; font-weight: bold; }
+#setup-columns { display: flex; flex-wrap: wrap; gap: 20px; }
+#preview-box { flex: 1 1 480px; background: #222; min-height: 270px; }
+#preview { width: 100%; display: block; }
+#setup-controls { flex: 1 1 380px; }
+#setup-controls .row { margin: 10px 0; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#setup-controls label { width: 100px; }
+#setup-controls label.inline { width: auto; margin-left: 10px; }
+#setup-controls input[type=text] { flex: 1 1 250px; }
+#setup-controls input[type=range] { flex: 1 1 150px; }
+#replay-setup:not(.rtsp) .rtsp-only { display: none !important; }
+#replay-setup.rtsp .usb-only { display: none !important; }
+#setup-controls .buttons input { padding: 6px 16px; }
+#message { color: #555; }
