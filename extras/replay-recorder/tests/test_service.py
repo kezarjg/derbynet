@@ -22,8 +22,10 @@ REPO = Path(__file__).resolve().parents[3]
 class FakeProc:
     """Writes a segment every 0.1 s into the segment directory until stopped."""
 
-    def __init__(self, seg_pattern, mode):
+    def __init__(self, seg_pattern, mode, term_delay=0):
         self.pattern = seg_pattern
+        self.term_delay = term_delay      # a hung v4l2 read: SIGTERM takes a while
+        self.terminated = False
         self.returncode = None
         self.stdout = None
         self.stderr = None
@@ -58,7 +60,11 @@ class FakeProc:
         self.paused = True
 
     def terminate(self):
-        self.exit(-15)
+        self.terminated = True
+        if self.term_delay:
+            asyncio.get_running_loop().call_later(self.term_delay, self.exit, -15)
+        else:
+            self.exit(-15)
 
     def kill(self):
         self.exit(-9)
@@ -74,12 +80,13 @@ class FakeFfmpeg:
         self.procs = []
         self.argvs = []
         self.files_at_spawn = []
+        self.term_delay = 0
 
     async def spawn(self, argv):
         pattern = argv[-1]
         self.files_at_spawn.append(sorted(os.listdir(os.path.dirname(pattern))))
         mode = self.modes.pop(0) if self.modes else "run"
-        p = FakeProc(pattern, mode)
+        p = FakeProc(pattern, mode, self.term_delay)
         self.argvs.append(argv)
         self.procs.append(p)
         return p
@@ -441,6 +448,70 @@ def test_stalled_ffmpeg_is_killed_and_restarted(tmp_path):
         await until(lambda: env.session.reports[-1]["state"] == "ok", what="ok report")
         await asyncio.sleep(1.0)                  # segments flowing: no false stall
         assert len(env.ff.procs) == 3 and env.ff.procs[-1].returncode is None
+        await stop(env, task)
+    run(go())
+
+
+def test_slow_dying_stalled_ffmpeg_stays_unhealthy_and_backs_off(tmp_path):
+    async def go():
+        env = Env(tmp_path, backoff_auto=False, stall_seconds=0.6)
+        env.ff.term_delay = 0.8                  # under KILL_WAIT: dies on SIGTERM, slowly
+        task = await started(env)
+        samples = []
+        sampling = True
+
+        async def sample():
+            while sampling:
+                samples.append((env.rec.healthy, env.rec.state()))
+                await asyncio.sleep(0.02)
+
+        env.ff.modes = ["stall", "stall", "run"]
+        first = env.ff.procs[-1]
+        first.pause()
+        await until(lambda: first.terminated, what="stall detected")
+        sampler = asyncio.get_running_loop().create_task(sample())
+        # While it dies, with its old segments still indexed: no clip.
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await until(lambda: env.gate.delays == [1], what="first backoff")
+        assert first.returncode == -15
+        for expect in ([1, 2], [1, 2, 4]):
+            env.gate.release()
+            await until(lambda: env.gate.delays == expect, timeout=8, what=str(expect))
+        n = len(env.session.reports)
+        await until(lambda: len(env.session.reports) > n + 1, what="report")
+        sampling = False
+        await sampler
+        assert samples and all(h is False and st == ("trouble", "ffmpeg restarting")
+                               for h, st in samples)
+        assert all(r["state"] == "trouble" for r in env.session.reports[n:])
+        await env.rec.idle()
+        assert env.cutter.cuts == [] and env.session.announced == []
+        env.gate.release()
+        await until(lambda: env.rec.healthy, what="recovery")
+        assert len(env.ff.procs) == 4
+        await until(lambda: env.session.reports[-1]["state"] == "ok", what="ok report")
+        await stop(env, task)
+    run(go())
+
+
+def test_unexpected_clip_error_is_reported_as_cut_failed(tmp_path, monkeypatch):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+
+        def boom(*a, **k):
+            raise RuntimeError("unexpected")
+        monkeypatch.setattr(service, "clip_name", boom)
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert env.cutter.cuts == [] and env.session.announced == []
+        assert env.rec.state() == ("trouble", "cut failed")
+        await until(lambda: env.session.reports[-1]["trouble"] == "cut failed", what="report")
+        monkeypatch.undo()
+        await env.rec.handle_message(cmd("START H2"))
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))   # service still running
+        await env.rec.idle()
+        assert len(env.session.announced) == 1
         await stop(env, task)
     run(go())
 

@@ -224,6 +224,7 @@ class Recorder:
         self._proc_started_at = 0.0
         self._newest_segment = None     # (path) of the current ffmpeg's newest segment
         self._newest_segment_at = None  # when it appeared
+        self._proc_live = False         # False from the moment we stop trusting proc
         self.healthy = False
         self.camera_missing = False
 
@@ -378,6 +379,7 @@ class Recorder:
             log.error("cannot start ffmpeg: %s", e)
             return False
         self._newest_segment = self._newest_segment_at = None
+        self._proc_live = True
         self._proc_started_at = self.clock()
         self.proc = proc
         self.fps_meter.reset()
@@ -396,6 +398,9 @@ class Recorder:
                                return_when=asyncio.FIRST_COMPLETED)
             restarting = restart_wait.done() and not exit_wait.done()
             stalled = stall_wait.done() and not exit_wait.done() and not restarting
+            # From here on this process is never healthy again, even while it
+            # takes up to KILL_WAIT to die with its old segments still indexed.
+            self._proc_live = False
             self.healthy = False
             if restarting:
                 log.info("restarting ffmpeg for new settings")
@@ -409,6 +414,7 @@ class Recorder:
                             (": " + " | ".join(stderr_tail)) if stderr_tail else "")
             return restarting
         finally:
+            self._proc_live = False
             exit_wait.cancel()
             restart_wait.cancel()
             stall_wait.cancel()
@@ -466,7 +472,10 @@ class Recorder:
                 if segs and segs[-1] != self._newest_segment:
                     self._newest_segment = segs[-1]
                     self._newest_segment_at = now
-                if (not self.healthy and proc is not None and proc.returncode is None
+                if (not self.healthy and self._proc_live and proc is not None
+                        and proc.returncode is None
+                        and self._newest_segment_at is not None
+                        and self._newest_segment_at >= self._proc_started_at
                         and segs):
                     self.healthy = True
                     self.backoff.reset()
@@ -543,7 +552,17 @@ class Recorder:
         log.error("cut failed: " + why, *args)
         self.cut_failed_at = self.clock()
 
-    async def _clip(self, replay_at, race_start, skipback_ms, record_after_ms, heat, test):
+    async def _clip(self, *args):
+        """A failed cut is reported and skipped, whatever the failure."""
+        try:
+            await self._clip_body(*args)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.exception("clip task")
+            self._cut_failed("unexpected error: %s", e)
+
+    async def _clip_body(self, replay_at, race_start, skipback_ms, record_after_ms, heat, test):
         buf = int(self.settings["buffer_seconds"])
         latency = int(self.settings.get("latency_ms", 0) or 0) / 1000.0
         start, end = cutter.window(race_start, replay_at, skipback_ms, record_after_ms, buf)
