@@ -53,6 +53,7 @@ DEFAULT_RECORD_AFTER_MS = 1000
 DEFAULT_SKIPBACK_MS = 4000
 
 RESTART_KEYS = {"source", "width", "height", "fps", "encoder", "buffer_seconds"}
+PREVIEW_SECONDS = 60       # keep the preview running this long after the last request
 CONTROL_KEYS = {"exposure", "gain", "white_balance", "mains_hz"}
 
 
@@ -196,7 +197,8 @@ class Recorder:
                  apply_controls=camera.apply_controls, probe_camera=probe_camera,
                  backoff_sleep=asyncio.sleep, ws_url="default", clock=time.monotonic,
                  scan_interval=SCAN_INTERVAL, report_interval=REPORT_INTERVAL,
-                 event_interval=EVENT_INTERVAL, stall_seconds=STALL_SECONDS):
+                 event_interval=EVENT_INTERVAL, stall_seconds=STALL_SECONDS,
+                 preview_seconds=PREVIEW_SECONDS):
         self.cfg = cfg
         self.session = session
         self.raceinfo = raceinfo
@@ -213,6 +215,9 @@ class Recorder:
         self.report_interval = report_interval
         self.event_interval = event_interval
         self.stall_seconds = stall_seconds
+        self.preview_seconds = preview_seconds
+        self._preview_wanted_at = None   # clock time DerbyNet last said preview_wanted
+        self.preview_active = False      # whether the current ffmpeg writes preview.jpg
 
         self.settings = camera.load_settings(cfg.state_dir)
         self.seg_dir = Path(cfg.shm_dir) / "segments"
@@ -277,7 +282,8 @@ class Recorder:
                 "fps": None if fps is None else round(fps, 1),
                 "free_bytes": self.free_bytes,
                 "cameras": self.cameras, "formats": self.formats, "controls": self.controls,
-                "settings": self.settings, "preview": False,
+                "settings": self.settings,
+                "preview": bool(self.preview_active and self._proc_live and self.healthy),
                 "video_directory": None if self.video_dir is None else str(self.video_dir),
                 "last_clip": self.last_clip}
 
@@ -310,6 +316,20 @@ class Recorder:
 
     def request_restart(self):
         self._restart.set()
+
+    def _preview_desired(self) -> bool:
+        """The setup page wants the preview, or did within preview_seconds."""
+        return (self._preview_wanted_at is not None
+                and self.clock() - self._preview_wanted_at < self.preview_seconds)
+
+    def _sync_preview(self):
+        """Restarts ffmpeg to switch the preview output on or off.  Like a
+        settings change this is deliberate: no backoff.  Nothing to do while
+        ffmpeg isn't running; the next start uses the current answer."""
+        if self._proc_live and self._preview_desired() != self.preview_active:
+            log.info("restarting ffmpeg to turn the preview %s",
+                     "off" if self.preview_active else "on")
+            self.request_restart()
 
     async def _sleep_or_restart(self, delay):
         """Backoff sleep, cut short by a settings change."""
@@ -371,8 +391,10 @@ class Recorder:
         if usb:  # every camera open: 60 Hz, manual exposure, gain, white balance
             if not await asyncio.to_thread(self.apply_controls, src["device"], settings):
                 log.warning("could not set camera controls on %s", src["device"])
+        self.preview_active = self._preview_desired()
         argv = (["ffmpeg", "-nostdin", "-progress", "pipe:1", "-nostats"]
-                + pipeline.ffmpeg_args(settings, self.seg_dir))
+                + pipeline.ffmpeg_args(settings, self.seg_dir,
+                                       preview_dir=self.cfg.shm_dir if self.preview_active else None))
         try:
             proc = await self.spawn(argv)
         except OSError as e:
@@ -719,6 +741,7 @@ class Recorder:
         await self._probe()
         while True:
             await self._report_once()
+            self._sync_preview()
             await asyncio.sleep(self.report_interval)
 
     async def _report_once(self):
@@ -744,6 +767,8 @@ class Recorder:
             except Exception as e:
                 self._throttle.warn("report", "report failed: %s", e)
                 return
+            if isinstance(resp, dict) and resp.get("preview_wanted"):
+                self._preview_wanted_at = self.clock()
             for key, attr in (("record_after_ms", "record_after_ms"),
                               ("skipback_ms", "skipback_ms")):
                 v = resp.get(key) if isinstance(resp, dict) else None

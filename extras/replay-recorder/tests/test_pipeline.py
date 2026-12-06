@@ -58,3 +58,32 @@ def test_config_load(tmp_path):
 def test_config_missing_file_gives_defaults(tmp_path):
     c = config.load(str(tmp_path / "nope.conf"))
     assert c.timer_user == "Timer"
+
+
+def test_preview_args_usb_stream_copies_atomically():
+    a = pipeline.preview_args(settings(), "/shm")
+    assert a == ["-map", "0:v", "-c:v", "copy", "-f", "image2", "-update", "1",
+                 "-atomic_writing", "1", "/shm/preview.jpg"]
+    assert "-r" not in a
+
+
+def test_preview_args_test_and_rtsp_decode_at_5_fps():
+    want = ["-map", "0:v", "-r", "5", "-c:v", "mjpeg", "-q:v", "5", "-f", "image2",
+            "-update", "1", "-atomic_writing", "1", "/shm/preview.jpg"]
+    s = settings()
+    s["source"] = {"kind": "test"}
+    assert pipeline.preview_args(s, "/shm/") == want
+    s["source"] = {"kind": "rtsp", "url": "rtsp://x/y"}
+    assert pipeline.preview_args(s, "/shm") == want
+
+
+def test_ffmpeg_args_with_preview_keeps_segment_output_last():
+    base = pipeline.ffmpeg_args(settings(), "/s")
+    a = pipeline.ffmpeg_args(settings(), "/s", preview_dir="/shm")
+    assert a[-1] == "/s/seg%06d.ts"
+    j = joined(a)
+    assert j.count("/shm/preview.jpg") == 1
+    # the preview output sits between the input and the segment output's options
+    assert j.index(DEV) < j.index("/shm/preview.jpg") < j.index("h264_vaapi")
+    assert [x for x in a if x != "/shm/preview.jpg"].count("-atomic_writing") == 1
+    assert pipeline.ffmpeg_args(settings(), "/s", preview_dir=None) == base

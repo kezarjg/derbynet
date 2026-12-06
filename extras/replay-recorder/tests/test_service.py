@@ -99,6 +99,7 @@ class FakeSession:
         self.reports = []
         self.announced = []
         self.sent = True
+        self.preview_wanted = False
 
     def login(self):
         self.logins += 1
@@ -106,7 +107,7 @@ class FakeSession:
     def report(self, report):
         self.reports.append(json.loads(json.dumps(report)))
         return {"record_after_ms": self.record_after_ms, "skipback_ms": 4000,
-                "preview_wanted": False}
+                "preview_wanted": self.preview_wanted}
 
     def announce(self, file, heat, fps, duration_ms):
         self.announced.append({"file": file, "heat": heat, "fps": fps,
@@ -172,7 +173,8 @@ class Gate:
 
 class Env:
     def __init__(self, tmp, disk_free=100 * GiB, record_after_ms=200, backoff_auto=True,
-                 raceinfo=None, cfg_extra=None, source=None, stall_seconds=5):
+                 raceinfo=None, cfg_extra=None, source=None, stall_seconds=5,
+                 preview_seconds=60):
         self.tmp = Path(tmp)
         self.videos = self.tmp / "videos"
         self.videos.mkdir(parents=True)
@@ -204,7 +206,7 @@ class Env:
             probe_camera=lambda s: ([], [], {}),
             backoff_sleep=self.gate.sleep, ws_url=None,
             scan_interval=0.05, report_interval=0.1, event_interval=0.1,
-            stall_seconds=stall_seconds)
+            stall_seconds=stall_seconds, preview_seconds=preview_seconds)
 
 
 def run(coro):
@@ -373,6 +375,46 @@ def test_trusted_settings_apply_controls_restart_and_save(tmp_path):
         assert env.ff.files_at_spawn[-1] == []   # buffer reset at restart
         await env.rec.handle_message({"topic": "replay-recorder-control", "type": "rescan",
                                       "trusted": True})
+        await stop(env, task)
+    run(go())
+
+
+def test_preview_starts_and_stops_with_a_deliberate_restart(tmp_path):
+    async def go():
+        env = Env(tmp_path, preview_seconds=0.5)
+        task = await started(env)
+        assert "preview.jpg" not in " ".join(env.ff.argvs[0])
+        assert env.session.reports[-1]["preview"] is False
+        env.session.preview_wanted = True
+        await until(lambda: len(env.ff.procs) == 2 and env.rec.healthy, what="preview start")
+        j = " ".join(env.ff.argvs[-1])
+        assert str(Path(env.cfg.shm_dir) / "preview.jpg") in j and "-atomic_writing 1" in j
+        assert env.ff.argvs[-1][-1].endswith("/seg%06d.ts")
+        await until(lambda: env.session.reports[-1]["preview"] is True, what="preview reported")
+        # Kept wanted: stays on, no further restarts.
+        await asyncio.sleep(1.0)
+        assert len(env.ff.procs) == 2
+        # No longer wanted: stops preview_seconds later.
+        env.session.preview_wanted = False
+        await until(lambda: len(env.ff.procs) == 3 and env.rec.healthy, what="preview stop")
+        assert "preview.jpg" not in " ".join(env.ff.argvs[-1])
+        await until(lambda: env.session.reports[-1]["preview"] is False, what="preview off")
+        # Deliberate restarts are not failures.
+        assert env.gate.delays == [] and env.rec.backoff.next() == 1
+        await stop(env, task)
+    run(go())
+
+
+def test_preview_after_ffmpeg_failure_recovers_with_preview(tmp_path):
+    async def go():
+        env = Env(tmp_path, preview_seconds=0.5)
+        env.ff.modes = ["exit"]          # first start fails
+        task = asyncio.get_running_loop().create_task(env.rec.run())
+        env.session.preview_wanted = True
+        await until(lambda: len(env.ff.procs) >= 2 and env.rec.healthy, what="recovered")
+        assert "preview.jpg" in " ".join(env.ff.argvs[-1])
+        await asyncio.sleep(0.3)
+        assert len(env.ff.procs) <= 3 and env.rec.healthy   # at most one deliberate restart
         await stop(env, task)
     run(go())
 
