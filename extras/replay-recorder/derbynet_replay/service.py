@@ -46,6 +46,8 @@ PROGRESS_STALE = 3.0     # no ffmpeg progress for this long counts as 0 fps
 CLOSE_WAIT = 3.0         # longest wait past the window end for its segment to close
 CUT_FAILED_SECONDS = 30  # how long a failed cut stays reported
 BACKOFF_MAX = 30
+STALL_SECONDS = 5        # no new segment for this long (or since start) = stalled
+KILL_WAIT = 2            # seconds between terminate and kill
 NICENESS = 5
 DEFAULT_RECORD_AFTER_MS = 1000
 DEFAULT_SKIPBACK_MS = 4000
@@ -194,7 +196,7 @@ class Recorder:
                  apply_controls=camera.apply_controls, probe_camera=probe_camera,
                  backoff_sleep=asyncio.sleep, ws_url="default", clock=time.monotonic,
                  scan_interval=SCAN_INTERVAL, report_interval=REPORT_INTERVAL,
-                 event_interval=EVENT_INTERVAL):
+                 event_interval=EVENT_INTERVAL, stall_seconds=STALL_SECONDS):
         self.cfg = cfg
         self.session = session
         self.raceinfo = raceinfo
@@ -210,6 +212,7 @@ class Recorder:
         self.scan_interval = scan_interval
         self.report_interval = report_interval
         self.event_interval = event_interval
+        self.stall_seconds = stall_seconds
 
         self.settings = camera.load_settings(cfg.state_dir)
         self.seg_dir = Path(cfg.shm_dir) / "segments"
@@ -218,6 +221,9 @@ class Recorder:
         self.backoff = Backoff()
         self.fps_meter = FpsMeter()
         self.proc = None
+        self._proc_started_at = 0.0
+        self._newest_segment = None     # (path) of the current ffmpeg's newest segment
+        self._newest_segment_at = None  # when it appeared
         self.healthy = False
         self.camera_missing = False
 
@@ -323,7 +329,7 @@ class Recorder:
         except ProcessLookupError:
             return
         try:
-            await asyncio.wait_for(proc.wait(), 5)
+            await asyncio.wait_for(proc.wait(), KILL_WAIT)
         except asyncio.TimeoutError:
             try:
                 proc.kill()
@@ -371,6 +377,8 @@ class Recorder:
         except OSError as e:
             log.error("cannot start ffmpeg: %s", e)
             return False
+        self._newest_segment = self._newest_segment_at = None
+        self._proc_started_at = self.clock()
         self.proc = proc
         self.fps_meter.reset()
         log.info("ffmpeg started (pid %s)", getattr(proc, "pid", "?"))
@@ -382,25 +390,46 @@ class Recorder:
             readers.append(asyncio.ensure_future(self._read_stderr(proc.stderr, stderr_tail)))
         exit_wait = asyncio.ensure_future(proc.wait())
         restart_wait = asyncio.ensure_future(self._restart.wait())
+        stall_wait = asyncio.ensure_future(self._watch_stall(proc))
         try:
-            await asyncio.wait({exit_wait, restart_wait}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({exit_wait, restart_wait, stall_wait},
+                               return_when=asyncio.FIRST_COMPLETED)
             restarting = restart_wait.done() and not exit_wait.done()
+            stalled = stall_wait.done() and not exit_wait.done() and not restarting
             self.healthy = False
             if restarting:
                 log.info("restarting ffmpeg for new settings")
                 self._restart.clear()
+            elif stalled:
+                log.warning("ffmpeg stalled: no new segment for %s s; killing it",
+                            self.stall_seconds)
             await self._terminate(proc)
-            if not restarting:
+            if not restarting and not stalled:
                 log.warning("ffmpeg exited with %s%s", proc.returncode,
                             (": " + " | ".join(stderr_tail)) if stderr_tail else "")
             return restarting
         finally:
             exit_wait.cancel()
             restart_wait.cancel()
+            stall_wait.cancel()
             if readers:
                 await asyncio.wait(readers, timeout=1)
             for r in readers:
                 r.cancel()
+
+    async def _watch_stall(self, proc):
+        """Returns when proc has written no new segment for stall_seconds (counted
+        from its start until the first one, which covers ffmpeg's start-up gap).
+        A hung camera or encoder is then handled exactly like an exit."""
+        while True:
+            await asyncio.sleep(min(self.scan_interval, self.stall_seconds / 4))
+            if self.proc is not proc:
+                return
+            last = self._newest_segment_at
+            if last is None:
+                last = self._proc_started_at
+            if self.clock() - last > self.stall_seconds:
+                return
 
     async def _read_progress(self, stream):
         frame = None
@@ -430,10 +459,15 @@ class Recorder:
     async def _scan_loop(self):
         while True:
             try:
-                self.index.scan(self.clock())
+                now = self.clock()
+                self.index.scan(now)
                 proc = self.proc
+                segs = self.index.covering(-math.inf, math.inf)
+                if segs and segs[-1] != self._newest_segment:
+                    self._newest_segment = segs[-1]
+                    self._newest_segment_at = now
                 if (not self.healthy and proc is not None and proc.returncode is None
-                        and self.index.covering(-math.inf, math.inf)):
+                        and segs):
                     self.healthy = True
                     self.backoff.reset()
                     log.info("recording")
@@ -474,10 +508,14 @@ class Recorder:
             self.race_start = now
             self.armed = True
         elif verb == "CANCEL":
-            # The heat was abandoned (or DerbyNet moved on): forget its gate time,
-            # and ignore a REPLAY until the next START or RACE_STARTS.  A REPLAY
-            # already received still gets its clip: DerbyNet sends CANCEL and
-            # the next START right after every REPLAY.
+            # Forget the gate time, and ignore any later REPLAY until the next
+            # START or RACE_STARTS (a rerun then cuts from its new start).  A
+            # REPLAY already received is NOT dropped: when the timer reports
+            # FINISHED, DerbyNet sends REPLAY, CANCEL, START <next heat> in that
+            # order within the same request (action.timer-message.inc calls
+            # send_replay_REPLAY, then advance_heat in inc/autoadvance.inc sends
+            # CANCEL and START), so dropping the pending cut here would lose
+            # every clip.
             self.race_start = None
             self.armed = False
         elif verb == "REPLAY":

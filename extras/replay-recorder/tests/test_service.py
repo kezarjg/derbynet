@@ -28,17 +28,22 @@ class FakeProc:
         self.stdout = None
         self.stderr = None
         self._done = asyncio.Event()
+        self.paused = False
         if mode == "exit":
             self.returncode = 1
             self._done.set()
+        elif mode == "stall":      # alive, but never writes a segment
+            self.paused = True
+            self._task = asyncio.get_running_loop().create_task(self._write())
         else:
             self._task = asyncio.get_running_loop().create_task(self._write())
 
     async def _write(self):
         n = 0
         while not self._done.is_set():
-            Path(self.pattern % n).write_bytes(b"x" * 100)
-            n += 1
+            if not self.paused:
+                Path(self.pattern % n).write_bytes(b"x" * 100)
+                n += 1
             try:
                 await asyncio.wait_for(self._done.wait(), 0.1)
             except asyncio.TimeoutError:
@@ -48,6 +53,9 @@ class FakeProc:
         if self.returncode is None:
             self.returncode = code
         self._done.set()
+
+    def pause(self):
+        self.paused = True
 
     def terminate(self):
         self.exit(-15)
@@ -157,7 +165,7 @@ class Gate:
 
 class Env:
     def __init__(self, tmp, disk_free=100 * GiB, record_after_ms=200, backoff_auto=True,
-                 raceinfo=None, cfg_extra=None, source=None):
+                 raceinfo=None, cfg_extra=None, source=None, stall_seconds=5):
         self.tmp = Path(tmp)
         self.videos = self.tmp / "videos"
         self.videos.mkdir(parents=True)
@@ -188,7 +196,8 @@ class Env:
             apply_controls=lambda dev, s: self.controls.append((dev, dict(s))) or True,
             probe_camera=lambda s: ([], [], {}),
             backoff_sleep=self.gate.sleep, ws_url=None,
-            scan_interval=0.05, report_interval=0.1, event_interval=0.1)
+            scan_interval=0.05, report_interval=0.1, event_interval=0.1,
+            stall_seconds=stall_seconds)
 
 
 def run(coro):
@@ -394,6 +403,44 @@ def test_ffmpeg_exit_backoff_trouble_and_recovery(tmp_path):
         assert env.gate.delays[-1] == 1
         env.gate.release()
         await until(lambda: env.rec.healthy, what="second recovery")
+        await stop(env, task)
+    run(go())
+
+
+def test_stalled_ffmpeg_is_killed_and_restarted(tmp_path):
+    async def go():
+        env = Env(tmp_path, backoff_auto=False, stall_seconds=0.6)
+        task = await started(env)
+        assert env.rec.state() == ("ok", "")
+        first = env.ff.procs[-1]
+        env.ff.modes = ["stall", "run"]
+        first.pause()                            # camera hangs: alive, no segments
+        await asyncio.sleep(0.4)
+        assert first.returncode is None          # not yet: under the stall timeout
+        await until(lambda: env.gate.delays == [1], what="stall detected")
+        assert first.returncode == -15           # terminated
+        assert env.rec.state() == ("trouble", "ffmpeg restarting")
+        n = len(env.session.reports)
+        await until(lambda: len(env.session.reports) > n + 1, what="report")
+        assert (env.session.reports[-1]["state"],
+                env.session.reports[-1]["trouble"]) == ("trouble", "ffmpeg restarting")
+        await env.rec.handle_message(cmd("REPLAY 1000 2 50"))
+        await env.rec.idle()
+        assert env.cutter.cuts == []
+        # The restart stalls from the start too: killed after the timeout.
+        env.gate.release()
+        await until(lambda: len(env.ff.procs) == 2, what="second spawn")
+        await asyncio.sleep(0.3)
+        assert env.ff.procs[1].returncode is None    # start-up gap is allowed
+        await until(lambda: env.gate.delays == [1, 2], what="start-up stall")
+        assert env.ff.procs[1].returncode == -15
+        env.gate.release()
+        await until(lambda: env.rec.healthy, what="recovery")
+        assert all(f == [] for f in env.ff.files_at_spawn)   # reset() every start
+        assert env.rec.state() == ("ok", "")
+        await until(lambda: env.session.reports[-1]["state"] == "ok", what="ok report")
+        await asyncio.sleep(1.0)                  # segments flowing: no false stall
+        assert len(env.ff.procs) == 3 and env.ff.procs[-1].returncode is None
         await stop(env, task)
     run(go())
 
