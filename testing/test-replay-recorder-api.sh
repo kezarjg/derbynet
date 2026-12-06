@@ -86,7 +86,8 @@ is "$(echo "$out" | jq -r .record_after_ms)" 1500 "response carries record_after
 is "$(echo "$out" | jq -r .skipback_ms)" 4000 "response carries skipback_ms"
 is "$(echo "$out" | jq -r .preview_wanted)" false "no preview wanted yet"
 is "$(sqlite3 "$DB" "SELECT ItemValue FROM RaceInfo WHERE ItemKey='replay_state'")" 2 "replay_state = CONNECTED"
-is "$(sqlite3 "$DB" "SELECT ItemValue FROM RaceInfo WHERE ItemKey='replay-recorder-report'" | jq -r .fps)" 119.5 "report stored"
+[ "${#REPORT}" -gt 200 ]; check "test report is longer than a RaceInfo value (200)" $?
+is "$(sqlite3 "$DB" "SELECT COUNT(*) FROM RaceInfo WHERE ItemKey='replay-recorder-report'")" 0 "report is not stored in RaceInfo"
 msg=$(poll_msg)
 contains "$msg" "fps" "coordinator status shows fps"
 contains "$msg" "GB" "coordinator status shows free space"

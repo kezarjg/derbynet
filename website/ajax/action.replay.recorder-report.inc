@@ -24,13 +24,8 @@ if (have_permission(TIMER_MESSAGE_PERMISSION)) {
     if (!is_array($report) || (count($report) > 0 && array_keys($report) === range(0, count($report) - 1))) {
       json_failure('bad-report', 'Report must be a JSON object.');
     } else {
-      try {
-        write_raceinfo('replay-recorder-report', $raw);
-      } catch (PDOException $e) {
-        // E.g., a RaceInfo column too short for the report.  The heartbeat
-        // matters more than the details.
-        error_log('replay.recorder-report: cannot store report: '.$e->getMessage());
-      }
+      // A failure to store the details (logged) must not fail the heartbeat.
+      write_recorder_report($report);
       write_raceinfo('replay_last_contact', time());
       if (isset($report['state']) && $report['state'] === 'trouble') {
         $trouble = isset($report['trouble']) && is_string($report['trouble']) ? $report['trouble'] : '';
@@ -39,8 +34,8 @@ if (have_permission(TIMER_MESSAGE_PERMISSION)) {
       } else {
         write_raceinfo('replay_state', REPLAY_CONNECTED);
       }
-      // Recorder reports 0 (Ready); the recording/playing states belong to the
-      // replay display.
+      // When the recorder is running it is the sole source of replay status
+      // (clip-mode replay displays don't report), so the status is always Ready.
       write_raceinfo('replay_reported', 0);
 
       $requested = intval(read_raceinfo('replay-preview-requested', 0));

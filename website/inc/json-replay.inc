@@ -11,8 +11,8 @@ function json_replay() {
     $msg = $replay['reported_status'].' ('.(time() - $replay['last_contact']).' sec.)';
     $icon = 'img/status/ok.png';
     // The recorder add-on reports its frame rate and free disk space.
-    $report = json_decode(read_raceinfo('replay-recorder-report', ''), true);
-    if (is_array($report)) {
+    $report = read_recorder_report();
+    if ($report !== null) {
       $details = array();
       if (isset($report['fps']) && is_numeric($report['fps'])) {
         $details[] = round($report['fps']).' fps';

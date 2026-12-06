@@ -53,6 +53,48 @@ function get_replay() {
                'trouble' => $trouble);
 }
 
+// The recorder's latest report (cameras, formats, controls, settings...) is too
+// big for a RaceInfo value, so it lives in a file in the event's data directory
+// ($homedir), or the system temp directory if there isn't one.
+function recorder_report_path() {
+  global $homedir;
+  $dir = (isset($homedir) && is_dir($homedir) && is_writable($homedir)) ? $homedir : sys_get_temp_dir();
+  return $dir.DIRECTORY_SEPARATOR.'replay-recorder-report.json';
+}
+
+// Returns the last report from the recorder as an array, or null if there isn't
+// one (or it's unreadable).
+function read_recorder_report() {
+  $json = @file_get_contents(recorder_report_path());
+  if ($json === false) {
+    return null;
+  }
+  $report = json_decode($json, true);
+  return is_array($report) ? $report : null;
+}
+
+// Atomically replaces the stored report.  Returns false (and logs) on failure.
+function write_recorder_report($report) {
+  $path = recorder_report_path();
+  $tmp = @tempnam(dirname($path), 'rpt');
+  if ($tmp === false) {
+    error_log("write_recorder_report: cannot create temp file in ".dirname($path));
+    return false;
+  }
+  if (file_put_contents($tmp, json_encode($report)) === false) {
+    error_log("write_recorder_report: cannot write $tmp");
+    @unlink($tmp);
+    return false;
+  }
+  @chmod($tmp, 0644);
+  if (!@rename($tmp, $path)) {
+    error_log("write_recorder_report: cannot rename $tmp to $path");
+    @unlink($tmp);
+    return false;
+  }
+  return true;
+}
+
 function send_replay_message($cmd) {
   global $homedir;
   global $db;
