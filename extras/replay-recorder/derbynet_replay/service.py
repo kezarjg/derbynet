@@ -168,8 +168,15 @@ def _valid_setting(key, value, default) -> bool:
     if key == "encoder":
         return value in ("vaapi", "software", "copy")
     if key == "source":
-        return (isinstance(value, dict) and value.get("kind", "usb") in ("usb", "test", "rtsp")
-                and all(isinstance(v, (str, int)) for v in value.values()))
+        if not (isinstance(value, dict) and value.get("kind", "usb") in ("usb", "test", "rtsp")
+                and all(isinstance(v, (str, int)) for v in value.values())):
+            return False
+        if value.get("kind") == "rtsp":
+            url = value.get("url")
+            return isinstance(url, str) and url.startswith("rtsp://") and len(url) > len("rtsp://")
+        return True
+    if key in ("width", "height", "fps"):
+        return isinstance(value, int) and not isinstance(value, bool) and value > 0
     if isinstance(default, int):
         return isinstance(value, int) and not isinstance(value, bool) and value >= 0
     return isinstance(value, type(default))

@@ -14,6 +14,8 @@ var RTSP = '@rtsp';
 var TEST = '@test';
 var WB_STEPS = [2800, 3500, 4500, 5500, 6500];
 
+var STALE_S = 6;           // three missed 2 s reports
+var g_rtsp_draft = false;  // RTSP chosen, but no address typed yet: nothing posted
 var g_report = null;       // latest report from the recorder
 var g_pending = {};        // changes not yet posted
 var g_debounce = null;
@@ -134,6 +136,17 @@ function mode_options(report) {
   return opts;
 }
 
+function render_not_reporting(age) {
+  var root = $id('replay-setup');
+  root.classList.remove('ok');
+  root.classList.add('trouble');
+  $id('status-state').textContent = 'Recorder not reporting' +
+      (age == null ? '' : ' (last report ' + age + ' s ago)');
+  $id('status-fps').textContent = '';
+  $id('status-disk').textContent = '';
+  $id('status-trouble').textContent = '';
+}
+
 function render_status(report) {
   var root = $id('replay-setup');
   var ok = report.state == 'ok';
@@ -150,12 +163,17 @@ function render_controls(report) {
   var s = report.settings || {};
   var src = s.source || {kind: 'usb'};
   var root = $id('replay-setup');
-  root.classList.toggle('rtsp', src.kind == 'rtsp');
+  if (src.kind == 'rtsp') {
+    g_rtsp_draft = false;
+  }
+  root.classList.toggle('rtsp', src.kind == 'rtsp' || g_rtsp_draft);
 
-  set_options($id('camera'), camera_options(report), camera_value(src));
-  $id('rtsp-url').value = src.url || '';
-  $id('rtsp-transport').value = src.transport || 'tcp';
-  $id('rtsp-latency').value = s.latency_ms || 0;
+  set_options($id('camera'), camera_options(report), g_rtsp_draft ? RTSP : camera_value(src));
+  if (!g_rtsp_draft) {
+    $id('rtsp-url').value = src.url || '';
+    $id('rtsp-transport').value = src.transport || 'tcp';
+    $id('rtsp-latency').value = s.latency_ms || 0;
+  }
 
   set_options($id('mode'), mode_options(report), mode_value(s.width, s.height, s.fps));
 
@@ -187,9 +205,13 @@ function render_controls(report) {
   $id('mains').value = String(s.mains_hz);
 }
 
-function render(report) {
+function render(report, age) {
   g_report = report;
-  render_status(report);
+  if (age != null && age > STALE_S) {
+    render_not_reporting(age);
+  } else {
+    render_status(report);
+  }
   var editing = Object.keys(g_pending).length > 0 || Date.now() - g_last_edit < HOLD_MS;
   if (!editing) {
     render_controls(report);
@@ -202,9 +224,9 @@ function poll() {
     data: {query: 'replay.recorder'},
     success: function(data) {
       if (data && data.report) {
-        render(data.report);
+        render(data.report, data.report_age);
       } else {
-        $id('status-state').textContent = 'No report from the recorder yet';
+        render_not_reporting(null);
       }
     },
     complete: function() { setTimeout(poll, POLL_MS); }
@@ -226,10 +248,12 @@ function reload_preview() {
 
 function on_camera_change() {
   var v = $id('camera').value;
+  g_rtsp_draft = (v == RTSP);
   if (v == RTSP) {
-    change('source', {kind: 'rtsp', url: $id('rtsp-url').value,
-                      transport: $id('rtsp-transport').value});
+    // Show the fields, but post nothing until there is an address: an rtsp
+    // source without one would take the recorder down.
     $id('replay-setup').classList.add('rtsp');
+    on_rtsp_change();
   } else if (v == TEST) {
     change('source', {kind: 'test'});
   } else {
@@ -242,7 +266,12 @@ function on_camera_change() {
 }
 
 function on_rtsp_change() {
-  change('source', {kind: 'rtsp', url: $id('rtsp-url').value,
+  var url = $id('rtsp-url').value.trim();
+  if (url.indexOf('rtsp://') != 0 || url.length <= 'rtsp://'.length) {
+    show_message(url == '' ? '' : 'The address must start with rtsp://');
+    return;
+  }
+  change('source', {kind: 'rtsp', url: url,
                     transport: $id('rtsp-transport').value});
   change('latency_ms', parseInt($id('rtsp-latency').value, 10) || 0);
 }

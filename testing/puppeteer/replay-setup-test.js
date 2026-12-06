@@ -49,6 +49,7 @@ puppeteer.launch({args: ['--no-sandbox'], executablePath: process.env.PUPPETEER_
     await page.waitForNavigation();
 
     var posts = [];
+    var age = 1;
     var previews = 0;
     await page.setRequestInterception(true);
     page.on('request', req => {
@@ -56,7 +57,7 @@ puppeteer.launch({args: ['--no-sandbox'], executablePath: process.env.PUPPETEER_
       const body = req.postData() || '';
       if (url.indexOf('query=replay.recorder') >= 0) {
         req.respond({status: 200, contentType: 'application/json',
-                     body: JSON.stringify({outcome: {summary: 'success'}, report: REPORT, report_age: 1})});
+                     body: JSON.stringify({outcome: {summary: 'success'}, report: REPORT, report_age: age})});
       } else if (req.method() == 'POST' && body.indexOf('replay.recorder-settings') >= 0) {
         posts.push(new URLSearchParams(body));
         req.respond({status: 200, contentType: 'application/json',
@@ -120,8 +121,19 @@ puppeteer.launch({args: ['--no-sandbox'], executablePath: process.env.PUPPETEER_
     await sleep(600);
     assert.equal(true, await page.$eval('#rtsp-url', e => e.offsetParent !== null));
     assert.equal(false, await page.$eval('#exposure', e => e.offsetParent !== null));
+    assert.equal(3, posts.length);  // nothing posted without an address
+    await sleep(2500);              // a report arriving doesn't undo the choice
+    assert.equal('@rtsp', await page.$eval('#camera', e => e.value));
+    await page.type('#rtsp-url', 'http://nope');
+    await page.$eval('#rtsp-url', e => e.dispatchEvent(new Event('change', {bubbles: true})));
+    await sleep(600);
+    assert.equal(3, posts.length);  // not an rtsp:// address
+    await page.$eval('#rtsp-url', e => { e.value = 'rtsp://cam/stream'; e.dispatchEvent(new Event('change', {bubbles: true})); });
+    await sleep(600);
     assert.equal(4, posts.length);
-    assert.equal('rtsp', JSON.parse(posts[3].get('settings')).source.kind);
+    var rs = JSON.parse(posts[3].get('settings'));
+    assert.equal('rtsp', rs.source.kind);
+    assert.equal('rtsp://cam/stream', rs.source.url);
 
     // Save posts save=1; Test replay and Rescan post commands.
     await page.click('#save');
@@ -134,6 +146,12 @@ puppeteer.launch({args: ['--no-sandbox'], executablePath: process.env.PUPPETEER_
     await page.click('#rescan');
     await sleep(300);
     assert.equal('rescan', posts[6].get('command'));
+
+    // A stale report is not shown as healthy.
+    age = 30;
+    await wait_for(page, () => document.getElementById('status-state').textContent.indexOf('not reporting') >= 0, 'stale report');
+    assert.equal(true, (await page.$eval('#status-state', e => e.textContent)).indexOf('30 s ago') >= 0);
+    assert.equal(true, await page.$eval('#replay-setup', e => e.classList.contains('trouble')));
 
     console.log('PASS');
     await browser.close();

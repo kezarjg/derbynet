@@ -419,6 +419,25 @@ def test_preview_after_ffmpeg_failure_recovers_with_preview(tmp_path):
     run(go())
 
 
+def test_bad_rtsp_url_and_nonpositive_sizes_are_ignored(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        task = await started(env)
+        before = json.loads(json.dumps(env.rec.settings))
+        for bad in ({"source": {"kind": "rtsp", "url": ""}},
+                    {"source": {"kind": "rtsp", "url": "http://x/y"}},
+                    {"source": {"kind": "rtsp"}},
+                    {"width": 0}, {"height": 0}, {"fps": 0}, {"fps": 1.5}):
+            await env.rec.handle_message(control(bad))
+        await asyncio.sleep(0.3)
+        assert env.rec.settings == before
+        assert len(env.ff.procs) == 1
+        await env.rec.handle_message(control({"source": {"kind": "rtsp", "url": "rtsp://h/s"}}))
+        await until(lambda: len(env.ff.procs) == 2, what="restart for a good rtsp url")
+        await stop(env, task)
+    run(go())
+
+
 def test_ffmpeg_exit_backoff_trouble_and_recovery(tmp_path):
     async def go():
         env = Env(tmp_path, backoff_auto=False)
