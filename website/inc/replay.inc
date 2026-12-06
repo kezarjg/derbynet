@@ -57,7 +57,11 @@ function send_replay_message($cmd) {
   global $homedir;
   global $db;
   $replay = get_replay();
-  if ($replay['state'] == REPLAY_CONNECTED) {
+  // Trouble only affects what the coordinator sees.  When commands go out over
+  // the websocket trigger port, there's no queue for a troubled replay to drain,
+  // so they're still sent.
+  if ($replay['state'] == REPLAY_CONNECTED ||
+      ($replay['state'] == REPLAY_TROUBLE && read_raceinfo('_ws_trigger_port'))) {
     if (maybe_send_ws_trigger(array('url' => read_raceinfo('_websocket_url'),
                                     'topic' => 'replay-commands',
                                     'type' => 'replay-cmd',
@@ -199,6 +203,55 @@ function send_replay_REPLAY($results = null) {
   $num_showings = read_raceinfo('replay-num-showings', '2');
   $rate = read_raceinfo('replay-rate', '50');
   send_replay_message("REPLAY ".$skipback." ".$num_showings." ".$rate);
+}
+
+// Returns the full path of the .mp4 clip named $file in the video-directory, or
+// false.  $file must be a plain file name: no path separators, no "..", no NUL
+// or control characters, no leading dot, and a .mp4 extension.  The resolved
+// path must lie directly inside the video directory.
+function replay_clip_path($file) {
+  if (!is_string($file) || $file === '' || strlen($file) > 255 ||
+      preg_match('/[\x00-\x1f\x7f\/\\\\]/', $file) ||
+      $file[0] == '.' ||
+      strtolower(substr($file, -4)) !== '.mp4') {
+    return false;
+  }
+  $dir = read_raceinfo('video-directory');
+  if (!is_string($dir) || $dir === '') {
+    return false;
+  }
+  $real_dir = realpath($dir);
+  if ($real_dir === false || !is_dir($real_dir)) {
+    return false;
+  }
+  $real = realpath($real_dir.DIRECTORY_SEPARATOR.$file);
+  if ($real === false || !is_file($real) || !is_readable($real) ||
+      dirname($real) !== $real_dir) {
+    return false;
+  }
+  return $real;
+}
+
+// "PLAY_CLIP url showings rate  -- play the recorded clip at url (relative to
+// the site root).  $file is a clip name that passed replay_clip_path.
+// onn TV sticks can only show about 30 fps smoothly, so when the replay rate is
+// above 25 percent the 60 fps copy (<name>_60fps.mp4), if there is one, is
+// sent in place of the original.
+// Returns the url.
+function send_replay_PLAY_CLIP($file) {
+  $num_showings = read_raceinfo('replay-num-showings', '2');
+  $rate = read_raceinfo('replay-rate', '50');
+  $chosen = $file;
+  if (is_numeric($rate) && floatval($rate) > 25 &&
+      strtolower(substr($file, -9)) !== '_60fps.mp4') {
+    $copy = substr($file, 0, -4).'_60fps.mp4';
+    if (replay_clip_path($copy) !== false) {
+      $chosen = $copy;
+    }
+  }
+  $url = 'video.php/'.rawurlencode($chosen).'?t='.time();
+  send_replay_message("PLAY_CLIP $url $num_showings $rate");
+  return $url;
 }
 
 // "CANCEL  -- cancel recording\r\n"
