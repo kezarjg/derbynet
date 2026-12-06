@@ -1,5 +1,6 @@
 """Cuts clips out of the segment buffer and makes the 60 fps copy."""
 import os
+import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -36,23 +37,39 @@ def _run(args):
         raise CutError("ffmpeg failed (%d): %s" % (r.returncode, r.stderr[-500:]))
 
 
+def _stage(segments, tmp: Path) -> list:
+    """Hard-link (or copy) segments into tmp so pruning can't remove them."""
+    staged = []
+    for i, s in enumerate(segments):
+        dst = tmp / ("%06d.ts" % i)
+        try:
+            os.link(s, dst)
+        except OSError:
+            try:
+                shutil.copyfile(s, dst)
+            except OSError as e:
+                raise CutError("cannot stage %s: %s" % (s, e))
+        staged.append(dst)
+    return staged
+
+
 def cut(segments, out) -> None:
-    """Concatenate segments into a normal-speed MP4 by stream copy."""
+    """Concatenate segments into a normal-speed MP4 by stream copy.  The
+    segments are linked into a private temp dir first, so concurrent pruning
+    of the buffer cannot break the cut."""
     segments = list(segments)
     if not segments:
         raise CutError("no segments to cut")
     out = Path(out)
-    fd, listfile = tempfile.mkstemp(suffix=".txt", prefix="concat-")
-    try:
-        with os.fdopen(fd, "w") as f:
-            for s in segments:
-                p = str(Path(s).resolve()).replace("'", "'\\''")
-                f.write("file '%s'\n" % p)
+    with tempfile.TemporaryDirectory(prefix="cut-") as t:
+        tmp = Path(t)
+        staged = _stage(segments, tmp)
+        listfile = tmp / "list.txt"
+        listfile.write_text("".join("file '%s'\n" % str(p).replace("'", "'\\''")
+                                    for p in staged))
         _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-f", "concat",
-              "-safe", "0", "-i", listfile, "-c", "copy", "-movflags", "+faststart",
+              "-safe", "0", "-i", str(listfile), "-c", "copy", "-movflags", "+faststart",
               str(out)])
-    finally:
-        os.unlink(listfile)
     if not out.exists() or out.stat().st_size == 0:
         raise CutError("cut produced no output")
 

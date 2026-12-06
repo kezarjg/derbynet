@@ -60,6 +60,28 @@ def test_cut(segs, tmp_path):
 
 
 @needs_ffmpeg
+def test_cut_survives_pruning(segs, tmp_path, monkeypatch):
+    work = tmp_path / "buf"
+    work.mkdir()
+    copies = []
+    for s in segs:
+        c = work / s.name
+        shutil.copy(s, c)
+        copies.append(c)
+    real_run = cutter._run
+
+    def run_after_delete(args):
+        for c in copies:          # the buffer prunes everything mid-cut
+            c.unlink()
+        return real_run(args)
+    monkeypatch.setattr(cutter, "_run", run_after_delete)
+    out = tmp_path / "clip.mp4"
+    cutter.cut(copies, out)
+    dur = float(ffprobe(out, "-show_entries", "format=duration", "-of", "csv=p=0"))
+    assert abs(dur - 3.0) < 0.1
+
+
+@needs_ffmpeg
 def test_cut_failure(tmp_path):
     with pytest.raises(cutter.CutError):
         cutter.cut([tmp_path / "missing.ts"], tmp_path / "o.mp4")
