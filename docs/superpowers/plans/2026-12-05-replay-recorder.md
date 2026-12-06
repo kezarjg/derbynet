@@ -60,7 +60,9 @@ approved 2026-12-05, on `feature/venue-mirror`). Read it alongside this plan.
     exposure (`auto_exposure=1`, `exposure_time_absolute` in 100 µs units,
     never above 83).
 - **Encoder chain, exactly:**
-  `-hwaccel vaapi -hwaccel_output_format vaapi -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 120 -i <dev> -vf scale_vaapi=format=nv12 -c:v h264_vaapi -profile:v main -b:v 12M -g 30`
+  `-hwaccel vaapi -hwaccel_output_format vaapi -f v4l2 -input_format mjpeg -video_size 1280x720 -framerate 120 -i <dev> -vf scale_vaapi=format=nv12 -c:v h264_vaapi -profile:v main -b:v 12M -g 30 -bf 1`
+  - `-bf 1` is required: it makes every other frame droppable, which the 60 fps
+    copy depends on.
   - Without `scale_vaapi=format=nv12` the encoder fails ("No usable encoding
     profile found"), because the camera's JPEGs are 4:2:2.
 - **Buffer:**
@@ -76,6 +78,10 @@ approved 2026-12-05, on `feature/venue-mirror`). Read it alongside this plan.
 - **Clip output:** a normal-speed MP4 with `-c copy -movflags +faststart`, in
   the event's `video-directory`, named `<heat name>_<YYYYmmdd-HHMMSS>.mp4`
   (heat name from `START`, else `heat`).
+- **60 fps copy:** next to each clip, `<same name>_60fps.mp4`, made by stream
+  copy with `-bsf:v "noise=drop=mod(round(pts*tb*120)\,2)" -video_track_timescale 120 -movflags +faststart`.
+  The server sends the 120 fps clip when `replay-rate` ≤ 25 and the copy
+  otherwise (onn sticks show at most ~30 fps; spec, "Still to verify").
 - **Commands:**
   - Existing: `START`, `RACE_STARTS`, `REPLAY`, `CANCEL`, `TEST`.
   - New: `PLAY_CLIP <url> <showings> <rate>`, sent on topic
@@ -149,6 +155,9 @@ The one hardware result that could still change the design. No branch work.
   Delete `replay-test/` from the venue PC.
 - **Gate:** if the sticks stutter, stop and return to the user. The fallback
   (a pre-slowed 30 fps copy) changes the design. Otherwise continue.
+- **Result (2026-12-06):** 25 % smooth, 50 % stuttered (24–44 % dropped). A
+  60 fps copy made by dropping B-frames plays at 50 % with 0 % dropped. The user
+  chose the 60 fps copy; the spec and Tasks 4 and 6 include it. Done.
 
 ### Task 2: Branch and the skipback work
 
@@ -225,12 +234,14 @@ The one hardware result that could still change the design. No branch work.
     `file` (basename only, no `/` or `..`), `heat` (name from `START`),
     `fps`, `duration_ms`.
     - It checks that the file exists in `video-directory`, then calls
-      `send_replay_PLAY_CLIP($url)`.
+      `send_replay_PLAY_CLIP($file)`.
     - It returns `json_success()` with `url`.
-  - **`send_replay_PLAY_CLIP(string $url)`** sends
+  - **`send_replay_PLAY_CLIP(string $file)`** sends
     `PLAY_CLIP <url> <replay-num-showings> <replay-rate>`.
-    - `$url` = `video.php/<rawurlencoded file>?t=<unix time>`, relative to the
-      site root.
+    - It uses `<name>_60fps.mp4` instead of `$file` when `replay-rate` > 25 and
+      that copy exists in `video-directory`; otherwise `$file`.
+    - `$url` = `video.php/<rawurlencoded chosen file>?t=<unix time>`, relative
+      to the site root.
   - **`send_replay_message` change:** it no longer drops commands in
     `REPLAY_TROUBLE` when `_ws_trigger_port` is set. Trouble only affects what
     the coordinator sees.
@@ -249,6 +260,9 @@ The one hardware result that could still change the design. No branch work.
   - Logged in as Timer, `replay.clip file=a.mp4` → success with `url`
     containing `video.php/a.mp4`.
   - `file=../x.mp4` → failure.
+  - With `a_60fps.mp4` also present: `replay-rate` 50 → the `PLAY_CLIP` URL
+    names `a_60fps.mp4`; `replay-rate` 25 → `a.mp4`. With no copy present,
+    rate 50 → `a.mp4`.
   - `curl -r 0-99 video.php/a.mp4` → 206 with 100 bytes.
   - `curl video.php/b.mp4` → 404.
   - With ws-server running and `_ws_trigger_port` set, a `node` listener
@@ -360,10 +374,14 @@ The one hardware result that could still change the design. No branch work.
   - **`cutter.cut(segments: list[Path], out: Path) -> None`** runs the ffmpeg
     concat demuxer with `-c copy -movflags +faststart` and raises
     `CutError` on failure.
+  - **`cutter.half_rate(clip: Path) -> Path`** writes `<stem>_60fps.mp4` with
+    the stream-copy drop from Global Constraints and returns its path; raises
+    `CutError` on failure.
 
 - [ ] **Step 1: Write failing pytest tests:**
   - `ffmpeg_args` for the default settings contains `scale_vaapi=format=nv12`,
-    `h264_vaapi`, `-g 30`, `-framerate 120` and the by-id device.
+    `h264_vaapi`, `-g 30`, `-bf 1`, `-framerate 120` and the by-id device.
+    The software encoder (tests) uses `libx264 -bf 1 -b-pyramid none -g 30`.
   - `formats()` parses a captured `--list-formats-ext` fixture (the ELP's
     output in `tests/fixtures/elp-formats.txt`, from the spec's camera test)
     into a list that includes 1280×720 with 120 in `fps`.
@@ -376,6 +394,9 @@ The one hardware result that could still change the design. No branch work.
   - `cut()` on three segments made by `ffmpeg -f lavfi testsrc2` writes an MP4
     whose duration is within 0.1 s of the total (needs ffmpeg on the build
     machine).
+  - `half_rate()` on a 2 s 120 fps clip encoded with the test encoder settings
+    gives 120 frames, and each frame's `framemd5` equals that of frame 2·i of
+    the full clip (no broken references).
 - [ ] **Step 2:** Run `python3 -m pytest extras/replay-recorder/tests`. It
   should fail.
 - [ ] **Step 3: Implement.** Use only the stdlib. Shell out to `ffmpeg` and
@@ -404,7 +425,9 @@ The one hardware result that could still change the design. No branch work.
   - **`server.Session`:**
     - `.login()` calls `role.login` as Timer.
     - `.report(dict) -> dict`, every 2 s, returning the settings from Task 5.
-    - `.announce(file, heat, fps, duration_ms)`.
+    - `.announce(file, heat, fps, duration_ms)`, called after both
+      `cutter.cut` and `cutter.half_rate` finish. If `half_rate` fails, it
+      announces the clip anyway and reports trouble.
   - **`service.Recorder`**, an asyncio main loop:
     - It supervises ffmpeg and restarts it with backoff.
     - It scans segments every 0.25 s.
@@ -448,8 +471,9 @@ The one hardware result that could still change the design. No branch work.
     `/derbynet/ws` and `replay-clip-mode` = 1.
   - Drive a heat with `testing/post-timer-log.sh` or `timer-message` actions
     (`STARTED`, then `FINISHED` with results).
-  - Within 5 s, an MP4 appears in `video-directory`, and a node listener
-    receives `PLAY_CLIP` with that file's URL.
+  - Within 5 s, an MP4 and its `_60fps.mp4` copy appear in `video-directory`,
+    and a node listener receives `PLAY_CLIP` with the copy's URL (default
+    `replay-rate` 50).
   - `ffprobe` duration ≥ race time + 1 s.
 - [ ] **Step 3:** Run both. They should fail.
 - [ ] **Step 4: Implement.**

@@ -289,7 +289,9 @@ them. The changes:
   pipeline from the hardware test: V4L2 MJPEG 1280×720 at 120 fps → VAAPI
   decode → `scale_vaapi=format=nv12` → `h264_vaapi`, Main profile, about
   12 Mbit/s. It uses a keyframe every 30 frames (0.25 s), so a cut never
-  starts more than 0.25 s early.
+  starts more than 0.25 s early. It uses **one B-frame** (`-bf 1`), so every
+  other frame is one that no other frame depends on. That is what makes the
+  60 fps copy (step 6 below) a stream copy.
 - **Camera settings at every start:**
   - 60 Hz power-line frequency.
   - Manual exposure at a configured value. Aim for 1–2 ms with the LED panel;
@@ -325,6 +327,12 @@ them. The changes:
      keyframe at or before the start.
   5. Write a normal-speed MP4 with `+faststart` to `video-directory`. It's
      ready about 1 s after the cut.
+  6. **Write a 60 fps copy** next to it (`<name>_60fps.mp4`) by dropping every
+     other frame without re-encoding:
+     `ffmpeg -i <clip> -c copy -bsf:v "noise=drop=mod(round(pts*tb*120)\,2)" -video_track_timescale 120 -movflags +faststart <copy>`.
+     It took 0.36 s for a 10 s clip on the venue PC, and every kept frame
+     decoded identical to the full clip. The displays play this copy at 0.5x
+     (see "Displays"). Both are announced together.
 
   All times are on the recorder's own clock, measured from when each command
   arrives, so nothing has to sync clocks.
@@ -444,7 +452,10 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 
 - **New action, clip announcement**, requiring the Timer role (the recorder
   logs in like `derby-timer.jar`). It records the clip and sends
-  `PLAY_CLIP <url> <showings> <rate>` with `send_replay_message`.
+  `PLAY_CLIP <url> <showings> <rate>` with `send_replay_message`. The server
+  picks the copy for the configured rate: the 120 fps clip at 25 % or below,
+  otherwise the 60 fps copy, so the stick shows at most about 30 frames per
+  second (see "Displays").
   `video.upload` is left as it is, so browser replay uploads keep working.
 - **New table, `ReplayClips`:**
   - clip id
@@ -492,8 +503,12 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
   `REPLAY` (they don't record).
 - Displays that should show replays open `replay.php` (with their kiosk
   `address`) instead of `kiosk.php`. Others use `kiosk.php` as usual.
-- Slow motion is applied at playback, so one file serves every display and the
-  archive. Quarter speed (`rate` 25) shows 30 frames per second on screen.
+- Slow motion is applied at playback, so one clip (plus its 60 fps copy)
+  serves every display and the archive.
+- **onn sticks show about 30 frames per second at most** in a browser (tested
+  2026-12-06, below). So the 120 fps clip plays at 0.25x (30 on screen) and the
+  60 fps copy at 0.5x (also 30 on screen). Last year's 0.5x with a 30 fps
+  camera showed 15.
 - The planned onn kiosk app opens `replay.php` like a browser would. Native
   clip playback is the app's own design decision.
 
@@ -518,6 +533,10 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 - **ffmpeg takes ~1.4 s to start capturing.** That only matters when the
   recorder (re)starts, not per heat.
 - **720p only on this PC.** 1080p needs faster hardware.
+- **0.75x and 1x replays stutter on onn sticks** in a browser, since even the
+  60 fps copy needs more than about 30 frames per second on screen. A 30 fps
+  copy made the same way (three B-frames) broke frames at keyframe boundaries
+  in testing, so it isn't used. Use 0.5x or 0.25x.
 
 ## Calls made by Claude (not discussed with the user)
 
@@ -548,6 +567,8 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
   straight over the WebSocket.
 - Camera settings live in a recorder-owned file, not in the event database.
 - RTSP is tested with MediaMTX and a phone app.
+- The 60 fps copy is named `<name>_60fps.mp4`, kept alongside the clip in the
+  archive, and chosen by the server from `replay-rate` (above 25 → the copy).
 
 ## Left to the builder
 
@@ -563,13 +584,24 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 
 ## Still to verify with hardware
 
-- **First, before building clip mode:** whether onn sticks play 120 fps H.264
-  Main clips smoothly at a reduced `playbackRate`. A clip from the camera test
-  can be played on a stick in a plain `<video>` page. If they can't, the
-  fallback is a pre-slowed 30 fps copy, which means a second encode on the
-  J1800. That would compete with the live encode and delay clips by roughly as
-  long as the clip, so it changes the design. The plan should start with this
-  test.
+- **Done 2026-12-06: onn stick playback** (kiosk #1, "onn. Full HD Streaming
+  Device", Android 14, 59.94 Hz, its preinstalled browser, measured over ADB
+  with `requestVideoFrameCallback` and `getVideoPlaybackQuality`):
+
+  | Clip | Speed | Shown fps | Dropped |
+  |---|---|---|---|
+  | 120 fps (test pattern or camera) | 25 % | 30.0 | 0 % |
+  | 120 fps test pattern | 50 % | ~39 | 24–32 % |
+  | 120 fps camera clip (full or tv range) | 50 % | ~37 | 41–44 % |
+  | 120 fps at 480p | 50 % | 46 | 17 % |
+  | 60 fps copy | 100 % | 37 | 36 % |
+  | **60 fps copy (B-frames dropped)** | **50 %** | **30.0** | **0 %** |
+
+  The stick tops out around 30–40 frames per second on screen, even for
+  ordinary 60 fps video, whatever the decode load. The user chose the 60 fps
+  copy (Recorder service, step 6) over replaying only at 0.25x. A native
+  player in the planned kiosk app may do better; test it when the app exists.
+  Only one stick was tested, with still and synthetic footage.
 - Exposure and light: the shortest exposure that gives a usable picture under
   the LED panel at the finish line, and whether cars look sharp at that
   exposure.
