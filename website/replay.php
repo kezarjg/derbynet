@@ -51,6 +51,9 @@ if (isset($_REQUEST['address'])) {
 <?php } ?>
 <script type="text/javascript">
 
+// The server's clock relative to this browser's, for judging how old a clip is.
+g_server_time_offset_ms = <?php echo round(microtime(true) * 1000); ?> - Date.now();
+console.log('Server time offset (ms):', g_server_time_offset_ms);
 g_clip_mode = <?php echo $clip_mode ? "true" : "false"; ?>;
 g_websocket_url = <?php echo json_encode(read_raceinfo('_websocket_url', '')); ?>;
 // If using websockets to listen for replay messages, this variable will hold

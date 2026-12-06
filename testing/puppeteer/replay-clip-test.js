@@ -44,7 +44,9 @@ async function new_page(browser) {
   await page.setViewport({width: 800, height: 450});
   await page.setRequestInterception(true);
   page.on('request', req => {
-    if (req.url().indexOf('js/message-poller.js') >= 0) {
+    if (req.url().indexOf('hang.mp4') >= 0) {
+      // Never answered: simulates a stalled download.
+    } else if (req.url().indexOf('js/message-poller.js') >= 0) {
       req.respond({status: 200, contentType: 'application/javascript', body: FAKE_POLLER});
     } else {
       req.continue();
@@ -144,6 +146,45 @@ puppeteer.launch({args: ['--no-sandbox'], executablePath: process.env.PUPPETEER_
     await wait_for(page, () => document.querySelector('#interior').contentWindow.interior_msgs.length == 2, 'error handling');
     assert.equal(['replay-started', 'replay-ended'], await interior_msgs(page));
     assert.equal(false, await clip_visible(page));
+
+    const reset_msgs = () => page.evaluate(() => document.querySelector('#interior').contentWindow.interior_msgs.length = 0);
+    const server_now = () => page.evaluate(() => Math.floor((Date.now() + g_server_time_offset_ms) / 1000));
+
+    // A clip that never loads is abandoned by the watchdog.
+    await reset_msgs();
+    await page.evaluate(() => { g_clip_initial_cap_ms = 500; });
+    await page.evaluate(t => deliver('PLAY_CLIP video.php/hang.mp4?t=' + t + ' 2 25'), await server_now());
+    await sleep(200);
+    assert.equal(true, await clip_visible(page));
+    await wait_for(page, () => document.querySelector('#interior').contentWindow.interior_msgs.length == 2, 'watchdog');
+    assert.equal(['replay-started', 'replay-ended'], await interior_msgs(page));
+    assert.equal(false, await clip_visible(page));
+
+    // Stale check uses server time: the stick's clock is 60 s slow, so the
+    // server's offset is +60 s and a clip stamped with server time is fresh.
+    await reset_msgs();
+    await page.evaluate(() => { g_server_time_offset_ms = 60000; g_clip_initial_cap_ms = 20000; });
+    await page.evaluate(t => deliver('PLAY_CLIP video.php/a.mp4?t=' + t + ' 2 25'), await server_now());
+    await wait_for(page, () => document.querySelector('#clip-video') &&
+                   document.querySelector('#clip-video').getBoundingClientRect().width > 0, 'skewed-clock clip to appear');
+    assert.equal(['replay-started'], await interior_msgs(page));
+    await page.evaluate(() => { for (var i = 0; i < 2; ++i) document.querySelector('#clip-video').dispatchEvent(new Event('ended')); });
+    await wait_for(page, () => document.querySelector('#interior').contentWindow.interior_msgs.length == 2, 'skewed-clock replay-ended');
+    // ... and a clip 60 s old by server time is still stale.
+    await reset_msgs();
+    await page.evaluate(t => deliver('PLAY_CLIP video.php/a.mp4?t=' + t + ' 2 25'), (await server_now()) - 60);
+    await sleep(300);
+    assert.equal(false, await clip_visible(page));
+    assert.equal(0, (await interior_msgs(page)).length);
+    await page.evaluate(() => { g_server_time_offset_ms = 0; });
+
+    // Only relative video.php/ urls are accepted.
+    for (const bad of ['http://example.com/a.mp4', '/video.php/a.mp4', 'other.php/a.mp4', 'video.php/../a.mp4']) {
+      await page.evaluate((u, t) => deliver('PLAY_CLIP ' + u + '?t=' + t + ' 2 25'), bad, now);
+      await sleep(200);
+      assert.equal(false, await clip_visible(page));
+      assert.equal(0, (await interior_msgs(page)).length);
+    }
 
     // No replay.message polling in clip mode
     let polled = false;
