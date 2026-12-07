@@ -23,7 +23,9 @@ def test_vaapi_default_args():
                  "-video_size 1280x720", "-profile:v main", "-b:v 12M"):
         assert want in j, want
     assert j.endswith("-f segment -segment_time 1 -segment_format mpegts "
-                      "-reset_timestamps 1 -strftime 0 /shm/segments/seg%06d.ts")
+                      "-reset_timestamps 1 -strftime 0 "
+                      "-segment_list /shm/segments/segments.csv -segment_list_type csv "
+                      "-segment_list_size 40 /shm/segments/seg%06d.ts")
 
 
 def test_software_args():

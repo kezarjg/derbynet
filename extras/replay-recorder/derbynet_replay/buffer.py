@@ -1,8 +1,10 @@
 """Index of the 1 s MPEG-TS segments ffmpeg writes into the tmpfs buffer."""
+import re
 import threading
 from pathlib import Path
 
 SEGMENT_SECONDS = 1.0
+LIST_NAME = "segments.csv"   # ffmpeg's -segment_list (see pipeline.py)
 MARGIN = 5  # extra segments kept so a cut capped at buffer_seconds survives pruning
 
 
@@ -27,11 +29,34 @@ class SegmentIndex:
         """Forget everything and delete the directory's segment files."""
         with self._lock:
             self._entries.clear()
-            for p in self.dir.glob("seg*.ts"):
+            for p in list(self.dir.glob("seg*.ts")) + [self.dir / LIST_NAME,
+                                                       self.dir / (LIST_NAME + ".tmp")]:
                 try:
                     p.unlink()
                 except OSError:
                     pass
+
+    def read_list(self) -> dict:
+        """{name: (start, end)} in video seconds, for the segments ffmpeg has
+        closed, from its segment list.  Lines that don't parse (a partial
+        line, if the list is ever read mid-write) are skipped; a missing list
+        is empty.  Entries may name segments already pruned."""
+        try:
+            text = (self.dir / LIST_NAME).read_text(errors="replace")
+        except OSError:
+            return {}
+        out = {}
+        for line in text.splitlines():
+            parts = line.strip().split(",")
+            if len(parts) != 3 or not re.fullmatch(r"seg\d+\.ts", parts[0]):
+                continue
+            try:
+                start, end = float(parts[1]), float(parts[2])
+            except ValueError:
+                continue
+            if end > start:
+                out[parts[0]] = (start, end)
+        return out
 
     def scan(self, now: float) -> None:
         with self._lock:

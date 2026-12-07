@@ -19,8 +19,16 @@ REPO = Path(__file__).resolve().parents[3]
 
 # ------------------------------------------------------------------ fakes ---
 
+def write_segment_list(seg_dir, entries):
+    """What ffmpeg's -segment_list csv does: rewrite the whole list, atomically."""
+    tmp = Path(seg_dir) / "segments.csv.tmp"
+    tmp.write_text("".join("%s,%.6f,%.6f\n" % e for e in entries))
+    os.replace(tmp, Path(seg_dir) / "segments.csv")
+
+
 class FakeProc:
-    """Writes a segment every 0.1 s into the segment directory until stopped."""
+    """Writes a 0.1 s segment every 0.1 s into the segment directory until
+    stopped, listing each one in segments.csv when the next one starts."""
 
     def __init__(self, seg_pattern, mode, term_delay=0):
         self.pattern = seg_pattern
@@ -42,8 +50,13 @@ class FakeProc:
 
     async def _write(self):
         n = 0
+        listed = []
         while not self._done.is_set():
             if not self.paused:
+                if n:
+                    listed.append((os.path.basename(self.pattern % (n - 1)),
+                                   (n - 1) * 0.1, n * 0.1))
+                    write_segment_list(os.path.dirname(self.pattern), listed)
                 Path(self.pattern % n).write_bytes(b"x" * 100)
                 n += 1
             try:
@@ -201,7 +214,6 @@ class Env:
         self.rec = service.Recorder(
             self.cfg, session=self.session, raceinfo=self.raceinfo,
             spawn=self.ff.spawn, cut=self.cutter.cut, half_rate=self.cutter.half_rate,
-            segment_duration=lambda p: 0.1,
             disk_free=lambda p: self.free,
             apply_controls=lambda dev, s: self.controls.append((dev, dict(s))) or True,
             probe_camera=lambda s: ([], [], {}),
@@ -857,12 +869,22 @@ class ReplayingFfmpeg(FakeFfmpeg):
         p = await super().spawn(argv)
         p.paused = True       # no 0.1 s dummy segments
 
+        src = {}
+        for line in (self.files[0].parent / "segments.csv").read_text().splitlines():
+            name, a, b = line.split(",")
+            src[name] = (float(a), float(b))
+
         async def play():
             t0 = time.monotonic()
+            listed = []
             for n, f in enumerate(self.files):
                 await asyncio.sleep(max(0.0, t0 + self.schedule(n) - time.monotonic()))
                 if p.returncode is not None:
                     return
+                if n:   # the previous segment closes as this one starts
+                    prev = self.files[n - 1].name
+                    listed.append((os.path.basename(p.pattern % (n - 1)),) + src[prev])
+                    write_segment_list(os.path.dirname(p.pattern), listed)
                 tmp = Path(p.pattern % n + ".part")
                 shutil.copyfile(f, tmp)
                 os.replace(tmp, p.pattern % n)
@@ -912,8 +934,10 @@ def test_test_clip_length_steady_segments(tmp_path):
 @needs_ffmpeg
 def test_test_clip_length_bursty_segments(tmp_path):
     async def go():
-        # Files appear in pairs every 2 s, as a bursty pipeline delivers them.
-        expected, d, d60, env = await real_test_clip(tmp_path, lambda n: (n // 2) * 2.0 + 0.01 * n)
+        # Files appear late, in pairs every 2 s, as a bursty pipeline
+        # delivers them (a file never appears before its video was captured).
+        expected, d, d60, env = await real_test_clip(
+            tmp_path, lambda n: (n // 2) * 2.0 + 1.0 + 0.01 * n)
         assert abs(d - expected) <= 0.3, (d, expected)
     run(go())
 
@@ -934,9 +958,37 @@ def test_raceinfo_php_test_sends_derbynets_test_replay(tmp_path):
     ri.set("replay_last_contact", str(int(time.time())))
     ri.set("replay-skipback", "4000")
     r = subprocess.run(php, env=env, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
-    # No trigger port in this scratch DB, so DerbyNet queued it instead.
+    # No trigger port in this scratch DB, so DerbyNet only queued it for
+    # polling pages: the recorder never sees that, so it's a failure.
+    assert r.returncode == 4 and "queued the test replay" in r.stderr, (r.returncode, r.stderr)
     assert raceinfo_rows(tmp_path / "d.sqlite3")["replay_queue"] == "TEST 4000 2 50\n"
+    # With a trigger port (a stand-in ws-server that reads the message): sent.
+    import socket
+    import threading
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    got = []
+
+    def accept():
+        c, _ = srv.accept()
+        with c:
+            data = b""
+            while True:
+                b = c.recv(4096)
+                if not b:
+                    break
+                data += b
+            got.append(data)
+    t = threading.Thread(target=accept)
+    t.start()
+    ri.set("_ws_trigger_port", "%d:127.0.0.1" % srv.getsockname()[1])
+    ri.set("_websocket_url", "/derbynet/ws")
+    r = subprocess.run(php, env=env, capture_output=True, text=True)
+    t.join(5)
+    srv.close()
+    assert r.returncode == 0, r.stderr
+    assert got and b'"cmd":"TEST 4000 2 50"' in got[0]
 
 
 def test_low_fps_threshold_is_100_at_120(tmp_path):
@@ -950,3 +1002,151 @@ def test_low_fps_threshold_is_100_at_120(tmp_path):
         env.rec.settings["fps"] = 60
         assert env.rec.fps_threshold() == 50
     run(go())
+
+
+# ------------------------------------------- planning from the segment list ---
+
+def planned_env(tmp_path, entries, appeared):
+    """An index holding segments named in entries [(name, start, end)], each
+    first seen at appeared[i] (the recorder's clock)."""
+    env = Env(tmp_path)
+    seg = env.rec.seg_dir
+    seg.mkdir(parents=True, exist_ok=True)
+    for (name, _, _), t in sorted(zip(entries, appeared), key=lambda x: x[1]):
+        (seg / name).write_bytes(b"x")
+        env.rec.index.scan(t)
+    write_segment_list(seg, entries)
+    return env
+
+
+def test_plan_uses_the_segment_list_and_runs_no_subprocess(tmp_path, monkeypatch):
+    import subprocess
+
+    def no(*a, **k):
+        raise AssertionError("_plan ran a subprocess")
+    for name in ("run", "Popen", "check_output", "call"):
+        monkeypatch.setattr(subprocess, name, no)
+    monkeypatch.setattr(os, "system", no)
+    # 1 s segments (video time 0..6); files appear at 100 + start, except two
+    # that appear late in a burst.  The clock-to-video offset is 100.
+    entries = [("seg%06d.ts" % i, float(i), float(i + 1)) for i in range(6)]
+    appeared = [100.0, 101.0, 102.9, 103.0, 104.0, 105.6]
+    env = planned_env(tmp_path, entries, appeared)
+    segs, offset, length, complete = env.rec._plan(101.6, 104.5)
+    assert [p.name for p in segs] == ["seg000001.ts", "seg000002.ts", "seg000003.ts",
+                                      "seg000004.ts"]
+    assert offset == pytest.approx(0.6) and length == pytest.approx(2.9)
+    assert complete
+    # Past the last closed segment: what there is, and not complete.
+    segs, offset, length, complete = env.rec._plan(104.2, 107.5)
+    assert [p.name for p in segs] == ["seg000004.ts", "seg000005.ts"]
+    assert offset == pytest.approx(0.2) and length == pytest.approx(1.8)
+    assert not complete
+    # Before the buffer: starts at the oldest segment.
+    segs, offset, length, _ = env.rec._plan(90.0, 101.5)
+    assert segs[0].name == "seg000000.ts" and offset == 0 and length == pytest.approx(1.5)
+
+
+def test_plan_ignores_pruned_entries_and_partial_lines(tmp_path):
+    entries = [("seg%06d.ts" % i, float(i), float(i + 1)) for i in range(4)]
+    env = planned_env(tmp_path, entries, [50.0, 51.0, 52.0, 53.0])
+    (env.rec.seg_dir / "seg000000.ts").unlink()        # pruned, still listed
+    env.rec.index.scan(53.5)
+    with open(env.rec.seg_dir / "segments.csv", "a") as f:
+        f.write("seg000004.ts,4.0")                     # a partial last line
+    segs, offset, length, complete = env.rec._plan(49.0, 53.5)
+    assert [p.name for p in segs] == ["seg000001.ts", "seg000002.ts", "seg000003.ts"]
+    assert offset == 0 and length == pytest.approx(2.5) and complete
+
+
+def test_plan_without_a_list_is_none(tmp_path):
+    env = planned_env(tmp_path, [], [])
+    (env.rec.seg_dir / "segments.csv").unlink()
+    assert env.rec._plan(0.0, 10.0) is None
+
+
+def test_fps_is_zero_when_video_time_stops(tmp_path):
+    """ffmpeg 7+ keeps printing -progress when no frames come in: out_time
+    stands still.  That is a full stall, 0 fps, after PROGRESS_STALE."""
+    async def go():
+        env = Env(tmp_path)
+        now = [100.0]
+        env.rec.clock = lambda: now[0]
+        stream = asyncio.StreamReader()
+        reader = asyncio.get_running_loop().create_task(env.rec._read_progress(stream))
+        for k in range(1, 13):                      # 6 s of a healthy 120 fps
+            stream.feed_data(progress_block(60 * k, 0, 0, k * 500000))
+            now[0] += 0.5
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert abs(env.rec.fps_meter.fps(now[0]) - 120) < 1
+        for _ in range(10):                          # 5 s of blocks, no new frames
+            stream.feed_data(progress_block(720, 0, 0, 6000000))
+            now[0] += 0.5
+            await asyncio.sleep(0)
+        assert env.rec.fps_meter.fps(now[0]) == 0.0
+        stream.feed_eof()
+        await reader
+    run(go())
+
+
+def run_progress(argv, seconds):
+    """Runs ffmpeg with -progress into a Recorder's progress reader for
+    `seconds`, then returns the measured rate."""
+    async def go(tmp):
+        env = Env(tmp)
+        proc = await asyncio.create_subprocess_exec(
+            *(["ffmpeg", "-nostdin", "-progress", "pipe:1", "-nostats"] + argv),
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL)
+        reader = asyncio.get_running_loop().create_task(env.rec._read_progress(proc.stdout))
+        await asyncio.sleep(seconds)
+        fps = env.rec.fps_meter.fps(env.rec.clock())
+        proc.terminate()
+        await proc.wait()
+        await reader
+        return fps
+    return go
+
+
+@needs_ffmpeg
+def test_fps_with_a_usb_like_copied_preview_first(tmp_path):
+    """With the preview output on, -progress describes the preview (the first
+    output).  For USB it is a stream copy of the camera's JPEGs, so frame= is
+    the camera's frames.  An MJPEG file read at its own rate stands in for the
+    camera."""
+    import subprocess
+    from derbynet_replay import camera, pipeline
+    cam = tmp_path / "cam.mkv"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=320x180:rate=120", "-t", "8", "-c:v", "mjpeg",
+                    "-q:v", "5", str(cam)], check=True)
+    s = camera.default_settings()
+    s.update(encoder="software", width=320, height=180)
+    s["source"] = {"kind": "usb", "device": str(cam)}
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    argv = pipeline.ffmpeg_args(s, seg, preview_dir=tmp_path)
+    i = argv.index("v4l2")              # -f v4l2 ... -framerate 120 -i dev  ->  -re -i dev
+    j = argv.index("-i")
+    argv = argv[:i - 1] + ["-re"] + argv[j:]
+    assert argv[argv.index("-i") + 2:argv.index("-i") + 6] == ["-map", "0:v", "-c:v", "copy"]
+    fps = asyncio.run(run_progress(argv, 4.0)(tmp_path / "env"))
+    assert fps is not None and abs(fps - 120) < 6, fps
+    assert (tmp_path / "preview.jpg").exists()
+
+
+@needs_ffmpeg
+def test_fps_with_a_decoded_preview_first(tmp_path):
+    """The test source's preview is decoded at 5 fps: frame= counts 5 a
+    second, and drop_frames the rest, so frame - dup + drop is still the
+    source's 120."""
+    from derbynet_replay import camera, pipeline
+    s = camera.default_settings()
+    s.update(encoder="software", width=320, height=180)
+    s["source"] = {"kind": "test"}
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    argv = pipeline.ffmpeg_args(s, seg, preview_dir=tmp_path)
+    fps = asyncio.run(run_progress(argv, 4.0)(tmp_path / "env"))
+    assert fps is not None and abs(fps - 120) < 6, fps

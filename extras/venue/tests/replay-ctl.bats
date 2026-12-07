@@ -129,6 +129,15 @@ CONF
   grep -q "raceinfo.php test " "$CALLS"
 }
 
+@test "test reports DerbyNet only queueing the test replay" {
+  good_conf
+  stub php 'echo "raceinfo.php: DerbyNet queued the test replay for polling replay pages instead of sending it over the WebSocket, so the recorder did not get it (is derbynet-replay-ws running, and _ws_trigger_port set?)" >&2; exit 4'
+  run "$CTL" test
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"did not send the test replay: DerbyNet queued"* ]]
+  [[ "$output" != *"test replay sent"* ]]
+}
+
 @test "test reports DerbyNet dropping the test replay" {
   good_conf
   stub php 'echo "raceinfo.php: DerbyNet did not send the test replay (no replay connected: is the recorder running?)" >&2; exit 3'

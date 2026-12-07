@@ -97,12 +97,22 @@ class FpsMeter:
     - Timed by the video, not by arrival: the blocks can arrive in bursts
       (seen with VAAPI on the venue PC), so the rate is frames per second of
       out_time over the last FPS_WINDOW seconds of video.
-    - Arrival time only tells whether ffmpeg is still making progress: none
-      for PROGRESS_STALE seconds counts as 0 fps."""
+    - Which output the numbers describe: ffmpeg's -progress frame=,
+      dup_frames= and drop_frames= are those of the FIRST output, which is
+      the preview when it is on (pipeline.ffmpeg_args puts it before the
+      segment output).  For USB that is a stream copy of the camera's JPEGs,
+      so frame= is the camera's frames.  For a decoded preview (test source,
+      RTSP) at 5 fps, frame= counts 5 a second and drop_frames= the frames
+      the rate conversion dropped, so frame - dup + drop is still the input
+      rate.  With no preview it is the segment output (120 CFR: duplicates).
+      Both cases are checked against real ffmpeg in the tests.
+    - Arrival time only tells whether ffmpeg is still making progress: no
+      advance of out_time for PROGRESS_STALE seconds counts as 0 fps (ffmpeg
+      7+ keeps printing -progress blocks when no frames come in)."""
 
     def __init__(self):
         self.samples = collections.deque()   # (out_time s, input frames)
-        self.last_arrival = None
+        self.last_arrival = None             # when out_time last advanced
         self.low_since = None
 
     def reset(self):
@@ -118,9 +128,9 @@ class FpsMeter:
             media = int(block["out_time_us"]) / 1e6
         except (KeyError, ValueError):
             return
-        self.last_arrival = t
         if self.samples and media <= self.samples[-1][0]:
-            return
+            return                           # no new video: not progress
+        self.last_arrival = t
         self.samples.append((media, frames))
         while len(self.samples) > 2 and media - self.samples[1][0] >= FPS_WINDOW:
             self.samples.popleft()
@@ -227,7 +237,7 @@ class _Throttle:
 class Recorder:
     def __init__(self, cfg: config.Config, *, session, raceinfo, spawn=spawn_process,
                  cut=cutter.cut, half_rate=cutter.half_rate,
-                 segment_duration=cutter.segment_duration, disk_free=disk_free,
+                 disk_free=disk_free,
                  apply_controls=camera.apply_controls, probe_camera=probe_camera,
                  backoff_sleep=asyncio.sleep, ws_url="default", clock=time.monotonic,
                  scan_interval=SCAN_INTERVAL, report_interval=REPORT_INTERVAL,
@@ -239,8 +249,6 @@ class Recorder:
         self.spawn = spawn
         self.cut = cut
         self.half_rate = half_rate
-        self.segment_duration = segment_duration
-        self._durations = {}             # (path, inode, size) -> seconds
         self.disk_free = disk_free
         self.apply_controls = apply_controls
         self.probe_camera = probe_camera
@@ -636,16 +644,18 @@ class Recorder:
         self.last_window = {"race_start": race_start, "replay_at": replay_at,
                             "start": start, "end": end}
         await asyncio.sleep(max(0.0, end - self.clock()))
-        # Wait for the segment holding the end to close: a newer one appears.
+        # Wait for the segment holding the end to close (it is then in
+        # ffmpeg's segment list), at most CLOSE_WAIT past the end.
         deadline = end + CLOSE_WAIT
         while self.clock() < deadline:
-            if len(self.index.covering(end, math.inf)) >= 2:
+            plan = self._plan(start, end)
+            if plan is not None and plan[3]:
                 break
             if self.proc is None or self.proc.returncode is not None:
                 break
             await asyncio.sleep(self.scan_interval / 2)
         else:
-            log.warning("segment after the clip never appeared; cutting what there is")
+            log.warning("the segment holding the clip's end never closed; cutting what there is")
 
         video_dir = self.video_dir
         if video_dir is None:
@@ -661,7 +671,7 @@ class Recorder:
         plan = await asyncio.to_thread(self._plan, start, end)
         if plan is None:
             return self._cut_failed("no segments for the window")
-        segments, offset, length = plan
+        segments, offset, length, _ = plan
         name = clip_name(heat, test)
         out = Path(video_dir) / name
         n = 2
@@ -680,51 +690,33 @@ class Recorder:
         await self._announce(out.name, "test" if test else (heat or ""), int(self.settings["fps"]),
                              int(round(length * 1000)))
 
-    def _duration(self, path) -> float:
-        try:
-            st = os.stat(path)
-        except OSError:
-            return buffer.SEGMENT_SECONDS
-        key = (str(path), st.st_ino, st.st_size)
-        if key not in self._durations:
-            try:
-                self._durations[key] = float(self.segment_duration(path))
-            except Exception as e:
-                log.warning("%s; assuming %s s", e, buffer.SEGMENT_SECONDS)
-                return buffer.SEGMENT_SECONDS
-            if len(self._durations) > 500:
-                self._durations.clear()
-        return self._durations[key]
-
     def _plan(self, start, end):
-        """(segments, offset, length) for the window, or None.  Blocking.
+        """(segments, offset, length, complete) for the window [start, end]
+        on the recorder's clock, or None if no closed segment overlaps it.
+        Reads ffmpeg's segment list only; runs no subprocess.
 
-        The segment holding the window end is found by when its file
-        appeared; from there the clip is measured back in video time (each
-        segment's own length), not by when the earlier files appeared.  File
-        appearance is only accurate to a scan, and on a bursty pipeline files
-        appear in clumps, so counting segments by appearance time gave clips
-        of the wrong length.  The clip is trimmed to length, starting
-        offset seconds into the joined segments."""
-        ordered = self.index.ordered()
-        last = None
-        for i, (_, s) in enumerate(ordered):
-            if s < end:
-                last = i
-        if last is None:
+        Segments are chosen and trimmed in video time, from the list's
+        start/end of each closed segment.  Video time maps to the clock by one
+        offset: a segment's file can't appear before its first frame was
+        captured, and late appearances (scan lag, a bursty pipeline) only make
+        appeared - start bigger, so the smallest value over the listed
+        segments is the best estimate.  complete is False while the window end
+        is past the last closed segment (cut later, or cut what there is)."""
+        listed = self.index.read_list()
+        segs = sorted(((p, a) + listed[p.name] for p, a in self.index.ordered()
+                       if p.name in listed), key=lambda x: x[2])
+        if not segs:
             return None
-        length = end - start
-        path, s = ordered[last]
-        total = min(max(end - s, 0.0), self._duration(path))
-        chosen = [path]
-        i = last - 1
-        while total < length and i >= 0:
-            total += self._duration(ordered[i][0])
-            chosen.insert(0, ordered[i][0])
-            i -= 1
-        if total <= 0:
+        offset = min(a - vs for _, a, vs, _ in segs)
+        want_start, want_end = start - offset, end - offset
+        last_end = segs[-1][3]
+        v_end = min(want_end, last_end)
+        chosen = [x for x in segs if x[3] > want_start and x[2] < v_end]
+        if not chosen:
             return None
-        return chosen, max(0.0, total - length), min(length, total)
+        v_start = max(want_start, chosen[0][2])
+        return ([x[0] for x in chosen], v_start - chosen[0][2], v_end - v_start,
+                want_end <= last_end)
 
     async def _announce(self, file, heat, fps, duration_ms):
         # Each report marks the replay CONNECTED; without that, DerbyNet drops

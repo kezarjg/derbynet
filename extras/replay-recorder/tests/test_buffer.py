@@ -82,3 +82,17 @@ def test_ordered(tmp_path):
     touch(tmp_path, "seg000000.ts")
     idx.scan(2.0)
     assert idx.ordered() == [(tmp_path / "seg000001.ts", 1.0), (tmp_path / "seg000000.ts", 2.0)]
+
+
+def test_read_list_and_reset_clears_it(tmp_path):
+    idx = SegmentIndex(tmp_path, 30)
+    (tmp_path / "segments.csv").write_text(
+        "seg000000.ts,0.000000,1.008333\nseg000001.ts,1.008333,2.008333\n"
+        "junk\nseg000002.ts,2.0\nseg000003.ts,x,y\n../etc.ts,0,1\n")
+    assert idx.read_list() == {"seg000000.ts": (0.0, 1.008333),
+                               "seg000001.ts": (1.008333, 2.008333)}
+    (tmp_path / "segments.csv.tmp").write_text("x")
+    idx.reset()
+    assert not (tmp_path / "segments.csv").exists()
+    assert not (tmp_path / "segments.csv.tmp").exists()
+    assert idx.read_list() == {}

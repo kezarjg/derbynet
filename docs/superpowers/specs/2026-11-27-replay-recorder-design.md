@@ -419,11 +419,12 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 **How it works (Claude's calls):**
 - **The preview comes from the recorder.** Only one program can open a USB
   camera, so the page can't open it itself.
-  - **USB:** the recorder already gets JPEG frames from the camera. It writes
-    one about every 0.2 s to a tmpfs file, with no extra encoding. That needs
-    a second ffmpeg output, or the recorder's own frame tap.
-  - **RTSP:** it decodes about 5 fps in hardware (VAAPI H.264 decode) to make
-    the JPEG.
+  - **USB:** the recorder already gets JPEG frames from the camera. A second
+    ffmpeg output stream-copies every camera frame to a tmpfs file
+    (`preview.jpg`, written atomically, so the page never reads half a JPEG),
+    with no extra encoding.
+  - **RTSP (and the test source):** it decodes and encodes a JPEG at 5 fps
+    (for RTSP, VAAPI H.264 decode).
   - **Serving it:** for USB the preview output is always on (a stream copy
     with no measurable CPU), because switching it would restart ffmpeg and
     empty the replay buffer whenever the setup page opens or closes. A decoded

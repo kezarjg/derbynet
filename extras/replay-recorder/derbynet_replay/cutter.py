@@ -53,17 +53,6 @@ def _stage(segments, tmp: Path) -> list:
     return staged
 
 
-def segment_duration(path) -> float:
-    """Length of one buffer segment, in seconds (ffprobe)."""
-    try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                            "-of", "csv=p=0", str(path)],
-                           capture_output=True, text=True, timeout=10)
-        return float(r.stdout.strip())
-    except (OSError, subprocess.SubprocessError, ValueError) as e:
-        raise CutError("cannot read the length of %s: %s" % (path, e))
-
-
 def cut(segments, out, start=0.0, duration=None) -> None:
     """Concatenate segments into a normal-speed MP4 by stream copy.  The
     segments are linked into a private temp dir first, so concurrent pruning

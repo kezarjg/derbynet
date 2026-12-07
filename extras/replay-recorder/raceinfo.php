@@ -6,7 +6,11 @@
 //   php raceinfo.php delete KEY
 //   php raceinfo.php test             send DerbyNet's test replay (the TEST command
 //                                     the setup page's button sends); exit 3 if
-//                                     DerbyNet dropped it (no replay connected)
+//                                     DerbyNet dropped it (no replay connected),
+//                                     4 if it only queued it for polling pages
+//                                     (the WebSocket trigger port is unset or
+//                                     ws-server is down), so the recorder never
+//                                     got it
 //
 // The active database is whatever <config dir>/config-database.inc opens, so
 // this works for any database type DerbyNet supports.  Environment:
@@ -72,10 +76,16 @@ try {
     // Some includes look at the request; there isn't one from the CLI.
     $_SERVER['REQUEST_METHOD'] = 'GET';
     require_once('inc/replay.inc');
-    if (!send_replay_TEST()) {
+    if (!send_replay_TEST($how)) {
       fwrite(STDERR, "raceinfo.php: DerbyNet did not send the test replay"
              ." (no replay connected: is the recorder running?)\n");
       exit(3);
+    }
+    if ($how !== 'websocket') {
+      fwrite(STDERR, "raceinfo.php: DerbyNet queued the test replay for polling replay pages"
+             ." instead of sending it over the WebSocket, so the recorder did not get it"
+             ." (is derbynet-replay-ws running, and _ws_trigger_port set?)\n");
+      exit(4);
     }
     exit(0);
   }

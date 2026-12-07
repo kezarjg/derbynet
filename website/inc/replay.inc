@@ -95,9 +95,13 @@ function write_recorder_report($report) {
   return true;
 }
 
-function send_replay_message($cmd) {
+// Returns true if the command was sent or queued.  If $how is passed, it is set
+// to 'websocket' (sent over the trigger port), 'queued' (left for polling
+// replay pages to collect) or null (dropped).
+function send_replay_message($cmd, &$how = null) {
   global $homedir;
   global $db;
+  $how = null;
   $replay = get_replay();
   // Trouble only affects what the coordinator sees.  When commands go out over
   // the websocket trigger port, there's no queue for a troubled replay to drain,
@@ -109,6 +113,7 @@ function send_replay_message($cmd) {
                                     'type' => 'replay-cmd',
                                     'cmd' => $cmd))) {
       // Prefer the websocket if it's available
+      $how = 'websocket';
     } else if (isset($homedir) && is_dir($homedir) && is_writable($homedir)) {
       $fp = fopen($homedir.DIRECTORY_SEPARATOR.'replay_queue', 'c+');
       try {
@@ -144,6 +149,9 @@ function send_replay_message($cmd) {
         error_log("send_replay_message: set autocommit throws ".$e->getMessage());
       }
     }
+    if ($how === null) {
+      $how = 'queued';
+    }
     return true;
   } else {
     return false;
@@ -178,7 +186,8 @@ function drain_queue() {
   return array_filter(explode("\n", $queue), 'not_empty_string');
 }
 
-function send_replay_TEST() {
+// $how: see send_replay_message.
+function send_replay_TEST(&$how = null) {
   // test <skipback_seconds> <repeat> <rate>
   $skipback = read_raceinfo('replay-skipback', '4000');
 
@@ -189,7 +198,7 @@ function send_replay_TEST() {
 
   $num_showings = read_raceinfo('replay-num-showings', '2');
   $rate = read_raceinfo('replay-rate', '50');
-  return send_replay_message("TEST ".$skipback." ".$num_showings." ".$rate);
+  return send_replay_message("TEST ".$skipback." ".$num_showings." ".$rate, $how);
 }
 
 // "START video_name_root  -- start recording video\r\n"

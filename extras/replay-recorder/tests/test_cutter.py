@@ -116,18 +116,6 @@ def test_half_rate_failure(tmp_path):
 
 
 @needs_ffmpeg
-def test_segment_duration(segs):
-    assert abs(cutter.segment_duration(segs[0]) - 1.0) < 0.02
-
-
-def test_segment_duration_failure(tmp_path):
-    bad = tmp_path / "bad.ts"
-    bad.write_bytes(b"not video")
-    with pytest.raises(cutter.CutError):
-        cutter.segment_duration(bad)
-
-
-@needs_ffmpeg
 @pytest.mark.parametrize("start,duration", [(0.6, 1.9), (0.3, 2.2), (0.0, 1.5), (1.1, 1.0)])
 def test_cut_trimmed(segs, tmp_path, start, duration):
     """Starts at the keyframe at or before start (keyframes every 0.25 s), so

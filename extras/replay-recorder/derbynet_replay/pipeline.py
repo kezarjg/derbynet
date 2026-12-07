@@ -3,6 +3,18 @@
 SEGMENT_TAIL = ["-f", "segment", "-segment_time", "1", "-segment_format", "mpegts",
                 "-reset_timestamps", "1", "-strftime", "0"]
 X264_PARAMS = "b-pyramid=none:b-adapt=0:scenecut=0"
+LIST_NAME = "segments.csv"   # also in buffer.py
+LIST_EXTRA = 10              # list entries kept beyond buffer_seconds
+
+
+def segment_list_args(seg_dir, buffer_seconds) -> list:
+    """The segment muxer's list of closed segments, name,start,end in video
+    seconds (continuous across segments even with -reset_timestamps).  With
+    a list size, ffmpeg rewrites it whole at each segment end (via a temp
+    file and rename), keeping the last entries only."""
+    return ["-segment_list", "%s/%s" % (str(seg_dir).rstrip("/"), LIST_NAME),
+            "-segment_list_type", "csv",
+            "-segment_list_size", str(int(buffer_seconds) + LIST_EXTRA)]
 
 
 def preview_args(settings: dict, shm_dir) -> list:
@@ -61,4 +73,6 @@ def ffmpeg_args(settings: dict, seg_dir, duration=None, preview_dir=None) -> lis
             a += ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "1",
                   "-x264-params", X264_PARAMS, "-g", "30", "-pix_fmt", "yuv420p"]
         a += ["-an"]
-    return a + SEGMENT_TAIL + ["%s/seg%%06d.ts" % str(seg_dir).rstrip("/")]
+    return (a + SEGMENT_TAIL
+            + segment_list_args(seg_dir, settings.get("buffer_seconds", 30))
+            + ["%s/seg%%06d.ts" % str(seg_dir).rstrip("/")])
