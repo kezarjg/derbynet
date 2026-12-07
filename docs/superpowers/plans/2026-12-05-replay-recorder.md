@@ -663,7 +663,7 @@ The one hardware result that could still change the design. No branch work.
 - [ ] **Step 5:** Install the built .deb on the venue PC (with the user's
   go-ahead). Then check:
   - `systemctl is-active derbynet-replay derbynet-replay-ws`
-  - `curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGVzdA==' http://172.20.102.10/derbynet/ws`
+  - `curl -i -N -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' http://172.20.102.10/derbynet/ws`
     → `101`
   - `derbynet-replay --status` → `ok`, fps ≈ 120
 - [ ] **Step 6: Commit:** `replay: derbynet-replay package and venue install`

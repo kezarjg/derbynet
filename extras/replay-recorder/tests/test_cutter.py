@@ -113,3 +113,37 @@ def test_half_rate_failure(tmp_path):
     bad.write_bytes(b"not a video")
     with pytest.raises(cutter.CutError):
         cutter.half_rate(bad)
+
+
+@needs_ffmpeg
+def test_segment_duration(segs):
+    assert abs(cutter.segment_duration(segs[0]) - 1.0) < 0.02
+
+
+def test_segment_duration_failure(tmp_path):
+    bad = tmp_path / "bad.ts"
+    bad.write_bytes(b"not video")
+    with pytest.raises(cutter.CutError):
+        cutter.segment_duration(bad)
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("start,duration", [(0.6, 1.9), (0.3, 2.2), (0.0, 1.5), (1.1, 1.0)])
+def test_cut_trimmed(segs, tmp_path, start, duration):
+    """Starts at the keyframe at or before start (keyframes every 0.25 s), so
+    the clip is duration plus at most 0.25 s, and every frame decodes."""
+    out = tmp_path / "clip.mp4"
+    cutter.cut(segs, out, start=start, duration=duration)
+    dur = float(ffprobe(out, "-show_entries", "format=duration", "-of", "csv=p=0"))
+    assert duration - 0.02 <= dur <= duration + 0.27, dur
+    first = ffprobe(out, "-select_streams", "v", "-show_entries", "packet=flags",
+                    "-of", "csv=p=0", "-read_intervals", "%+#1").splitlines()[0]
+    assert first.startswith("K")
+    pkts = ffprobe(out, "-count_packets", "-show_entries", "stream=nb_read_packets",
+                   "-of", "csv=p=0").strip()
+    frames = ffprobe(out, "-count_frames", "-show_entries", "stream=nb_read_frames",
+                     "-of", "csv=p=0").strip()
+    assert pkts == frames
+    half = cutter.half_rate(out)
+    assert abs(float(ffprobe(half, "-show_entries", "format=duration", "-of", "csv=p=0"))
+               - dur) < 0.05

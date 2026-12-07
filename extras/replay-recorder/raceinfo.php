@@ -4,6 +4,9 @@
 //   php raceinfo.php get KEY          prints the value (exit 1 if there is none)
 //   php raceinfo.php set KEY VALUE
 //   php raceinfo.php delete KEY
+//   php raceinfo.php test             send DerbyNet's test replay (the TEST command
+//                                     the setup page's button sends); exit 3 if
+//                                     DerbyNet dropped it (no replay connected)
 //
 // The active database is whatever <config dir>/config-database.inc opens, so
 // this works for any database type DerbyNet supports.  Environment:
@@ -24,8 +27,8 @@ function fail($msg) {
 $args = array_slice($argv, 1);
 $op = isset($args[0]) ? $args[0] : '';
 if (!(($op == 'get' && count($args) == 2) || ($op == 'set' && count($args) == 3) ||
-      ($op == 'delete' && count($args) == 2))) {
-  fwrite(STDERR, "usage: php raceinfo.php get KEY | set KEY VALUE | delete KEY\n");
+      ($op == 'delete' && count($args) == 2) || ($op == 'test' && count($args) == 1))) {
+  fwrite(STDERR, "usage: php raceinfo.php get KEY | set KEY VALUE | delete KEY | test\n");
   exit(2);
 }
 
@@ -64,6 +67,17 @@ try {
   if ($dbtype == 'sqlite') {
     // Wait out a brief lock held by the web server.
     $db->exec('PRAGMA busy_timeout = 5000');
+  }
+  if ($op == 'test') {
+    // Some includes look at the request; there isn't one from the CLI.
+    $_SERVER['REQUEST_METHOD'] = 'GET';
+    require_once('inc/replay.inc');
+    if (!send_replay_TEST()) {
+      fwrite(STDERR, "raceinfo.php: DerbyNet did not send the test replay"
+             ." (no replay connected: is the recorder running?)\n");
+      exit(3);
+    }
+    exit(0);
   }
   $key = $args[1];
   if ($op == 'get') {

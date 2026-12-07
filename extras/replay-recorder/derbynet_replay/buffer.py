@@ -61,6 +61,11 @@ class SegmentIndex:
         return sorted(((p, e[0]) for p, e in self._entries.items()),
                       key=lambda x: (x[1], x[0].name))
 
+    def ordered(self) -> list:
+        """[(path, start)] for every segment, in time order."""
+        with self._lock:
+            return self._ordered()
+
     def covering(self, start: float, end: float) -> list:
         """Segments overlapping [start, end), in time order.  A segment spans
         from its start to the next segment's start (the newest, 1 s)."""

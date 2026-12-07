@@ -8,6 +8,7 @@
 #        derbynet-replay-ctl disable      stop and disable both services, clear the keys
 #        derbynet-replay-ctl still FILE   save one camera frame as FILE (a JPEG)
 #        derbynet-replay-ctl test         send DerbyNet's test replay, as the setup page does
+#                                         (the recorder must be running)
 #
 # Run it with sudo.  Environment, for tests: DERBYNET_REPLAY_CONF (config file),
 # DERBYNET_REPLAY_LIB (where the recorder is installed).
@@ -32,7 +33,7 @@ as_service() {
 
 # load_config: sets the cfg_* variables from the config file (defaults for
 # what it omits).
-cfg_server_url="" cfg_timer_user="" cfg_timer_password="" cfg_website_dir=""
+cfg_timer_password="" cfg_website_dir=""
 cfg_config_dir="" cfg_shm_dir="" cfg_php="" cfg_ws_path="" cfg_ws_trigger=""
 load_config() {
   if [ -e "$CONF" ] && [ ! -r "$CONF" ]; then
@@ -45,14 +46,13 @@ sys.path.insert(0, sys.argv[2])
 from urllib.parse import urlparse
 from derbynet_replay import config
 c = config.load(sys.argv[1])
-for v in (c.server_url, c.timer_user, c.timer_password, c.website_dir, c.config_dir,
+for v in (c.timer_password, c.website_dir, c.config_dir,
           c.shm_dir, c.php, urlparse(c.ws_url).path or "/derbynet/ws", c.ws_trigger):
     print(v)
 ' "$CONF" "$LIB")
-  [ "${#vals[@]}" = 9 ] || die "cannot read the recorder's configuration (is $LIB installed?)"
-  cfg_server_url="${vals[0]}" cfg_timer_user="${vals[1]}" cfg_timer_password="${vals[2]}"
-  cfg_website_dir="${vals[3]}" cfg_config_dir="${vals[4]}" cfg_shm_dir="${vals[5]}"
-  cfg_php="${vals[6]}" cfg_ws_path="${vals[7]}" cfg_ws_trigger="${vals[8]}"
+  [ "${#vals[@]}" = 7 ] || die "cannot read the recorder's configuration (is $LIB installed?)"
+  cfg_timer_password="${vals[0]}" cfg_website_dir="${vals[1]}" cfg_config_dir="${vals[2]}"
+  cfg_shm_dir="${vals[3]}" cfg_php="${vals[4]}" cfg_ws_path="${vals[5]}" cfg_ws_trigger="${vals[6]}"
 }
 
 # need_config: for commands that act on the recorder's settings.
@@ -66,7 +66,7 @@ need_config() {
   fi
 }
 
-# raceinfo ARGS...: run raceinfo.php (get/set/delete KEY [VALUE]).
+# raceinfo ARGS...: run raceinfo.php (get/set/delete KEY [VALUE], or test).
 raceinfo() {
   DERBYNET_WEBSITE_DIR="$cfg_website_dir" DERBYNET_CONFIG_DIR="$cfg_config_dir" \
     as_service "$cfg_php" "$LIB/raceinfo.php" "$@"
@@ -162,26 +162,16 @@ cmd_still() {
   die "no camera frames in $cfg_shm_dir (is the recorder running?)"
 }
 
+# cmd_test: DerbyNet's own send_replay_TEST, called through raceinfo.php
+# as the service user.  (The setup page's action needs the coordinator's
+# login, which the box doesn't have; it needs no login from the CLI.)
 cmd_test() {
-  need_config
-  local jar body
-  jar="$(mktemp)"
-  trap 'rm -f "$jar"' EXIT
-  # the password goes through curl's config on stdin, not the command line
-  local pw="${cfg_timer_password//\\/\\\\}"
-  pw="${pw//\"/\\\"}"
-  body="$(printf 'data-urlencode = "password=%s"\n' "$pw" |
-    curl -fsS -m 10 -c "$jar" --config - \
-      --data-urlencode "action=role.login" --data-urlencode "name=$cfg_timer_user" \
-      "${cfg_server_url%/}/action.php")" || die "could not reach DerbyNet at $cfg_server_url"
-  grep -q '"summary" *: *"success"' <<<"$body" || die "DerbyNet refused the login for '$cfg_timer_user'"
-  body="$(curl -fsS -m 10 -b "$jar" \
-      --data-urlencode "action=replay.recorder-settings" --data-urlencode "command=test" \
-      "${cfg_server_url%/}/action.php")" || die "could not reach DerbyNet at $cfg_server_url"
-  if grep -q '"summary" *: *"success"' <<<"$body"; then
+  load_config
+  local err
+  if err="$(raceinfo test 2>&1)"; then
     echo "test replay sent"
   else
-    die "DerbyNet did not send the test replay: $body"
+    die "DerbyNet did not send the test replay: ${err#raceinfo.php: }"
   fi
 }
 

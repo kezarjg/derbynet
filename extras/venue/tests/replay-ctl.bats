@@ -1,5 +1,5 @@
 #!/usr/bin/env bats
-# derbynet-replay-ctl, with systemctl, php, curl and ffmpeg stubbed.
+# derbynet-replay-ctl, with systemctl, php and ffmpeg stubbed.
 
 load helpers
 
@@ -114,30 +114,28 @@ CONF
   [[ "$output" == *"usage"* ]]
 }
 
-@test "test logs in as the Timer role and sends command=test like the setup page" {
+@test "test sends DerbyNet's test replay through raceinfo.php, with no login" {
   good_conf
-  stub curl 'echo "curl $*" >> "$CALLS"
-cat >> "$CALLS.stdin" 2>/dev/null || true
-echo "{\"outcome\":{\"summary\":\"success\"}}"'
   run "$CTL" test
   [ "$status" -eq 0 ]
   [[ "$output" == *"test replay sent"* ]]
-  grep -q "action=role.login" "$CALLS"
-  grep -q "name=Timer" "$CALLS"
-  grep -q "action=replay.recorder-settings" "$CALLS"
-  grep -q "command=test" "$CALLS"
-  grep -q "http://venue.example/derbynet/action.php" "$CALLS"
-  # the password is not on the command line
-  ! grep -q 's3cret' "$CALLS"
-  grep -q 'password=s3cret\\"x' "$CALLS.stdin"
+  grep -q "raceinfo.php test \[web=/var/www/html/derbynet conf=\]" "$CALLS"
+  ! grep -q "role.login" "$CALLS"
 }
 
-@test "test reports a refused login" {
+@test "test works with the defaults when there is no conf" {
+  run "$CTL" test
+  [ "$status" -eq 0 ]
+  grep -q "raceinfo.php test " "$CALLS"
+}
+
+@test "test reports DerbyNet dropping the test replay" {
   good_conf
-  stub curl 'echo "{\"outcome\":{\"summary\":\"failure\"}}"'
+  stub php 'echo "raceinfo.php: DerbyNet did not send the test replay (no replay connected: is the recorder running?)" >&2; exit 3'
   run "$CTL" test
   [ "$status" -ne 0 ]
-  [[ "$output" == *"refused the login"* ]]
+  [[ "$output" == *"no replay connected"* ]]
+  [[ "$output" != *"test replay sent"* ]]
 }
 
 @test "status shows both units and the recorder's last report" {
@@ -190,13 +188,4 @@ exit 0'
   run "$CTL" enable
   [ "$status" -ne 0 ]
   grep -q "raceinfo.php delete replay-clip-mode" "$CALLS"
-}
-
-@test "test removes its cookie jar even when it dies" {
-  good_conf
-  stub mktemp 'echo "$BATS_TEST_TMPDIR/jar"; : > "$BATS_TEST_TMPDIR/jar"'
-  stub curl 'echo "{\"outcome\":{\"summary\":\"failure\"}}"'
-  run "$CTL" test
-  [ "$status" -ne 0 ]
-  [ ! -e "$BATS_TEST_TMPDIR/jar" ]
 }

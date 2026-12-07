@@ -158,4 +158,23 @@ awk "BEGIN{exit !(${dur60:-0} >= $RACE + 1)}"; check "60 fps copy duration $dur6
 [ "$(grep -c PLAY_CLIP "$T/received.txt")" = 1 ]; check "exactly one PLAY_CLIP" $?
 is "$(info replay_state)" 2 "replay still CONNECTED after the clip"
 
+# The test replay, as derbynet-replay-ctl test sends it (raceinfo.php test).
+# The clip is replay-skipback (4 s) + replay-record-after (1 s) + the 0.25 s
+# scan pad, starting up to one GOP (0.25 s) early.
+DERBYNET_WEBSITE_DIR="$WEBSITE" DERBYNET_CONFIG_DIR="$T/config" \
+    php "$RECORDER/raceinfo.php" test
+check "raceinfo.php test sends the test replay" $?
+test60=""
+for i in $(seq 80); do
+    test60=$(cd "$T/videos" && ls -- test_*_60fps.mp4 2>/dev/null | head -1)
+    [ -n "$test60" ] && [ "$(grep -c PLAY_CLIP "$T/received.txt")" = 2 ] && break
+    sleep 0.1
+done
+[ -n "$test60" ]; check "test clip and its 60 fps copy appeared" $?
+contains "$(grep PLAY_CLIP "$T/received.txt" | tail -n 1)" "PLAY_CLIP video.php/test_" "PLAY_CLIP for the test clip"
+tdur=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$T/videos/${test60%_60fps.mp4}.mp4")
+awk "BEGIN{d=${tdur:-0}-5.25; exit !(d <= 0.3 && d >= -0.3)}"; check "test clip duration $tdur within 0.3 s of 5.25" $?
+tdur60=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$T/videos/$test60")
+awk "BEGIN{d=${tdur60:-0}-5.25; exit !(d <= 0.3 && d >= -0.3)}"; check "test 60 fps copy duration $tdur60 within 0.3 s of 5.25" $?
+
 finish

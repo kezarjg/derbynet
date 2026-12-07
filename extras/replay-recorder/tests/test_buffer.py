@@ -73,3 +73,12 @@ def test_reset(tmp_path):
 
 def test_covering_empty(tmp_path):
     assert SegmentIndex(tmp_path, 30).covering(0, 1) == []
+
+
+def test_ordered(tmp_path):
+    idx = SegmentIndex(tmp_path, 30)
+    touch(tmp_path, "seg000001.ts")
+    idx.scan(1.0)
+    touch(tmp_path, "seg000000.ts")
+    idx.scan(2.0)
+    assert idx.ordered() == [(tmp_path / "seg000001.ts", 1.0), (tmp_path / "seg000000.ts", 2.0)]

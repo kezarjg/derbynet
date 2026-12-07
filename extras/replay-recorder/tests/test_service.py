@@ -134,7 +134,7 @@ class FakeCutter:
         self.halves = []
         self.half_fails = False
 
-    def cut(self, segments, out):
+    def cut(self, segments, out, start=0.0, duration=None):
         segments = list(segments)
         assert segments, "cut called with no segments"
         for s in segments:
@@ -201,6 +201,7 @@ class Env:
         self.rec = service.Recorder(
             self.cfg, session=self.session, raceinfo=self.raceinfo,
             spawn=self.ff.spawn, cut=self.cutter.cut, half_rate=self.cutter.half_rate,
+            segment_duration=lambda p: 0.1,
             disk_free=lambda p: self.free,
             apply_controls=lambda dev, s: self.controls.append((dev, dict(s))) or True,
             probe_camera=lambda s: ([], [], {}),
@@ -266,7 +267,7 @@ def test_race_starts_then_replay_cuts_task6_window(tmp_path):
         assert abs(w["race_start"] - t0) < 0.05 and abs(w["replay_at"] - t1) < 0.05
         start, end = cutter.window(w["race_start"], w["replay_at"], 4000, 200, 30)
         assert w["start"] == start
-        assert w["end"] == pytest.approx(end + env.rec.scan_interval)
+        assert w["end"] == pytest.approx(end + env.rec.scan_interval, abs=1e-6)
         segs, out = env.cutter.cuts[0]
         assert out.parent == env.videos
         assert re.fullmatch(r"Lions_Round1_Heat01_\d{8}-\d{6}\.mp4", out.name)
@@ -302,7 +303,7 @@ def test_replay_without_race_starts_uses_skipback(tmp_path):
         await env.rec.idle()
         w = env.rec.last_window
         assert w["race_start"] is None
-        assert w["start"] == pytest.approx(w["replay_at"] - 1.5)
+        assert w["start"] == pytest.approx(w["replay_at"] - 1.5, abs=1e-6)
         assert len(env.session.announced) == 1
         await stop(env, task)
     run(go())
@@ -629,8 +630,9 @@ def test_test_command_names_clip_test(tmp_path):
         name = env.cutter.cuts[0][1].name
         assert re.fullmatch(r"test_\d{8}-\d{6}\.mp4", name)
         w = env.rec.last_window
-        assert w["end"] == pytest.approx(w["replay_at"] + env.rec.scan_interval)
-        assert w["start"] == pytest.approx(w["replay_at"] - 2.0)
+        # record_after (200 ms from the fake report) applies to TEST too
+        assert w["end"] - w["replay_at"] == pytest.approx(0.2 + env.rec.scan_interval, abs=1e-6)
+        assert w["replay_at"] - w["start"] == pytest.approx(2.0, abs=1e-6)
         await stop(env, task)
     run(go())
 
@@ -732,3 +734,183 @@ def test_raceinfo_php_get_set(tmp_path):
     (tmp_path / "config-database.inc").write_text("<?php ?>\n")
     with pytest.raises(raceinfo_client.RaceInfoError):
         ri.get("video-directory")
+
+
+# ------------------------------------------------- frame rate (venue fix a) ---
+
+def progress_block(frame, dup, drop, out_time_us):
+    return ("frame=%d\nfps=0.00\nstream_0_0_q=-0.0\nbitrate=N/A\ntotal_size=N/A\n"
+            "out_time_us=%d\nout_time_ms=%d\nout_time=00:00:00.000000\n"
+            "dup_frames=%d\ndrop_frames=%d\nspeed=1x\nprogress=continue\n"
+            % (frame, out_time_us, out_time_us, dup, drop)).encode()
+
+
+BURSTS = [4, 1, 2, 6, 1, 3, 1, 4, 2]   # blocks per burst, irregular
+
+
+async def feed_bursty(env, camera_fps, seconds, check_from=7.0):
+    """ffmpeg's -progress, every 0.5 s of video, at 120 fps CFR with duplicates
+    filling in for a camera_fps camera, but arriving in irregular bursts:
+    silence, then several blocks at once (as seen with VAAPI on the venue).
+    On average the blocks still arrive in real time."""
+    now = [100.0]
+    env.rec.clock = lambda: now[0]
+    stream = asyncio.StreamReader()
+    reader = asyncio.get_running_loop().create_task(env.rec._read_progress(stream))
+    readings = []
+    k = 0
+    b = 0
+    while k * 0.5 < seconds:
+        blocks_per_burst = BURSTS[b % len(BURSTS)]
+        b += 1
+        burst_every = blocks_per_burst * 0.5
+        for _ in range(blocks_per_burst):
+            k += 1
+            t = k * 0.5
+            frame = int(120 * t)
+            dup = int(round((120 - camera_fps) * t))
+            stream.feed_data(progress_block(frame, dup, 0, int(t * 1e6)))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # sample like the 2 s report would, at several points between bursts
+        for step in range(4):
+            if k * 0.5 >= check_from:
+                readings.append(env.rec.fps_meter.fps(now[0]))
+                readings.append(env.rec.state())
+            now[0] += burst_every / 4
+    stream.feed_eof()
+    await reader
+    return readings
+
+
+def test_fps_meter_bursty_progress_gives_the_camera_rate(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        readings = await feed_bursty(env, 110, 30)
+        fps = [r for r in readings if not isinstance(r, tuple)]
+        states = [r for r in readings if isinstance(r, tuple)]
+        assert fps and all(f is not None and abs(f - 110) < 1.0 for f in fps), fps
+        assert all(not s[1].startswith("low frame rate") for s in states), states
+    run(go())
+
+
+def test_fps_meter_still_reports_a_slow_camera(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        env.rec.healthy = True
+        readings = await feed_bursty(env, 60, 30)
+        fps = [r for r in readings if not isinstance(r, tuple)]
+        assert all(abs(f - 60) < 1.0 for f in fps), fps
+        assert readings[-1] == ("trouble", "low frame rate 60")
+    run(go())
+
+
+# ------------------------------------- TEST clip length, real cuts (venue c) ---
+
+needs_ffmpeg = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="no ffmpeg")
+
+
+def encode_segments(d, n):
+    from derbynet_replay import camera, pipeline
+    s = camera.default_settings()
+    s.update(encoder="software", width=320, height=180)
+    s["source"] = {"kind": "test"}
+    d.mkdir(parents=True, exist_ok=True)
+    import subprocess
+    subprocess.run(["ffmpeg", "-y"] + pipeline.ffmpeg_args(s, str(d), duration=n),
+                   check=True, capture_output=True)
+    return sorted(d.glob("seg*.ts"))
+
+
+class ReplayingFfmpeg(FakeFfmpeg):
+    """Plays pre-encoded 1 s segments into the buffer on a schedule:
+    schedule(n) = seconds after start when segment n appears."""
+
+    def __init__(self, files, schedule):
+        super().__init__()
+        self.files, self.schedule = files, schedule
+
+    async def spawn(self, argv):
+        p = await super().spawn(argv)
+        p.paused = True       # no 0.1 s dummy segments
+
+        async def play():
+            t0 = time.monotonic()
+            for n, f in enumerate(self.files):
+                await asyncio.sleep(max(0.0, t0 + self.schedule(n) - time.monotonic()))
+                if p.returncode is not None:
+                    return
+                tmp = Path(p.pattern % n + ".part")
+                shutil.copyfile(f, tmp)
+                os.replace(tmp, p.pattern % n)
+        p._play = asyncio.get_running_loop().create_task(play())
+        return p
+
+
+def ffprobe_duration(path):
+    import subprocess
+    return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                                 "-of", "csv=p=0", str(path)], capture_output=True, text=True,
+                                check=True).stdout)
+
+
+async def real_test_clip(tmp_path, schedule):
+    files = encode_segments(tmp_path / "src", 14)
+    env = Env(tmp_path / "env", record_after_ms=1500)
+    env.ff = ReplayingFfmpeg(files, schedule)
+    rec = service.Recorder(
+        env.cfg, session=env.session, raceinfo=env.raceinfo, spawn=env.ff.spawn,
+        disk_free=lambda p: 100 * GiB, apply_controls=lambda d, s: True,
+        probe_camera=lambda s: ([], [], {}), ws_url=None,
+        scan_interval=0.05, report_interval=0.1, event_interval=0.1)
+    env.rec = rec
+    task = await started(env)
+    await asyncio.sleep(6.5)
+    await rec.handle_message(cmd("TEST 2000 2 50"))   # skipback 2 s
+    await asyncio.sleep(0.1)
+    await rec.idle()
+    await stop(env, task)
+    clips = sorted(env.videos.glob("test_*.mp4"))
+    assert len(clips) == 2, clips             # the clip and its 60 fps copy
+    expected = 2.0 + 1.5 + rec.scan_interval   # skipback + record_after + scan pad
+    return expected, ffprobe_duration(clips[0]), ffprobe_duration(clips[1]), env
+
+
+@needs_ffmpeg
+def test_test_clip_length_steady_segments(tmp_path):
+    async def go():
+        expected, d, d60, env = await real_test_clip(tmp_path, lambda n: n * 1.0)
+        assert abs(d - expected) <= 0.3, (d, expected)
+        assert abs(d60 - expected) <= 0.3, (d60, expected)
+        assert len(env.session.announced) == 1
+    run(go())
+
+
+@needs_ffmpeg
+def test_test_clip_length_bursty_segments(tmp_path):
+    async def go():
+        # Files appear in pairs every 2 s, as a bursty pipeline delivers them.
+        expected, d, d60, env = await real_test_clip(tmp_path, lambda n: (n // 2) * 2.0 + 0.01 * n)
+        assert abs(d - expected) <= 0.3, (d, expected)
+    run(go())
+
+
+@pytest.mark.skipif(shutil.which("php") is None, reason="no php")
+def test_raceinfo_php_test_sends_derbynets_test_replay(tmp_path):
+    import subprocess
+    make_db(tmp_path / "d.sqlite3", "/v")
+    (tmp_path / "config-database.inc").write_text(
+        "<?php\n$db = new PDO('sqlite:%s');\n?>\n" % (tmp_path / "d.sqlite3"))
+    env = dict(os.environ, DERBYNET_WEBSITE_DIR=str(REPO / "website"),
+               DERBYNET_CONFIG_DIR=str(tmp_path))
+    php = ["php", str(Path(raceinfo_client.SCRIPT)), "test"]
+    r = subprocess.run(php, env=env, capture_output=True, text=True)
+    assert r.returncode == 3 and "no replay connected" in r.stderr   # nothing connected
+    ri = raceinfo_client.RaceInfo(str(REPO / "website"), config_dir=str(tmp_path))
+    ri.set("replay_state", "2")                       # what the recorder's report does
+    ri.set("replay_last_contact", str(int(time.time())))
+    ri.set("replay-skipback", "4000")
+    r = subprocess.run(php, env=env, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    # No trigger port in this scratch DB, so DerbyNet queued it instead.
+    assert raceinfo_rows(tmp_path / "d.sqlite3")["replay_queue"] == "TEST 4000 2 50\n"

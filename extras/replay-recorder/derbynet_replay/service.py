@@ -43,6 +43,8 @@ LOW_DISK_BYTES = 2 * 1024 ** 3
 LOW_FPS = 110            # at 120 fps; scaled for other modes
 LOW_FPS_SECONDS = 10
 PROGRESS_STALE = 3.0     # no ffmpeg progress for this long counts as 0 fps
+FPS_WINDOW = 5.0         # seconds of video the frame rate is measured over
+FPS_MIN_SPAN = 1.0       # no rate until this much video has been seen
 CLOSE_WAIT = 3.0         # longest wait past the window end for its segment to close
 CUT_FAILED_SECONDS = 30  # how long a failed cut stays reported
 BACKOFF_MAX = 30
@@ -86,19 +88,40 @@ class Backoff:
 
 
 class FpsMeter:
-    """Frame rate from ffmpeg's -progress frame counts over the last ~2 s."""
+    """The camera's real frame rate, from ffmpeg's -progress blocks.
+
+    - Real frames only: the output runs at a constant 120 fps, and ffmpeg
+      duplicates frames to fill in when the camera delivers fewer, so the
+      count is the input frames, frame - dup_frames + drop_frames.
+    - Timed by the video, not by arrival: the blocks can arrive in bursts
+      (seen with VAAPI on the venue PC), so the rate is frames per second of
+      out_time over the last FPS_WINDOW seconds of video.
+    - Arrival time only tells whether ffmpeg is still making progress: none
+      for PROGRESS_STALE seconds counts as 0 fps."""
 
     def __init__(self):
-        self.samples = collections.deque()
+        self.samples = collections.deque()   # (out_time s, input frames)
+        self.last_arrival = None
         self.low_since = None
 
     def reset(self):
         self.samples.clear()
+        self.last_arrival = None
         self.low_since = None
 
-    def feed(self, frame: int, t: float, threshold: float) -> None:
-        self.samples.append((t, frame))
-        while len(self.samples) > 2 and t - self.samples[1][0] >= 2.0:
+    def feed(self, block: dict, t: float, threshold: float) -> None:
+        """One -progress block (key -> value strings), arrived at time t."""
+        try:
+            frames = int(block["frame"]) - int(block.get("dup_frames", 0) or 0) \
+                + int(block.get("drop_frames", 0) or 0)
+            media = int(block["out_time_us"]) / 1e6
+        except (KeyError, ValueError):
+            return
+        self.last_arrival = t
+        if self.samples and media <= self.samples[-1][0]:
+            return
+        self.samples.append((media, frames))
+        while len(self.samples) > 2 and media - self.samples[1][0] >= FPS_WINDOW:
             self.samples.popleft()
         fps = self.fps(t)
         if fps is not None and fps < threshold:
@@ -108,20 +131,22 @@ class FpsMeter:
             self.low_since = None
 
     def fps(self, now: float):
-        if not self.samples:
+        if self.last_arrival is None:
             return None
-        t1, f1 = self.samples[-1]
-        if now - t1 > PROGRESS_STALE:
+        if now - self.last_arrival > PROGRESS_STALE:
             return 0.0
-        t0, f0 = self.samples[0]
-        if t1 - t0 < 0.5:
+        if len(self.samples) < 2:
             return None
-        return (f1 - f0) / (t1 - t0)
+        m0, f0 = self.samples[0]
+        m1, f1 = self.samples[-1]
+        if m1 - m0 < FPS_MIN_SPAN:
+            return None
+        return (f1 - f0) / (m1 - m0)
 
     def low_for(self, now: float) -> float:
         """Seconds the rate has been below threshold (stalled counts too)."""
-        if self.samples and now - self.samples[-1][0] > PROGRESS_STALE:
-            since = self.low_since if self.low_since is not None else self.samples[-1][0]
+        if self.last_arrival is not None and now - self.last_arrival > PROGRESS_STALE:
+            since = self.low_since if self.low_since is not None else self.last_arrival
             return now - since
         return 0.0 if self.low_since is None else now - self.low_since
 
@@ -200,7 +225,8 @@ class _Throttle:
 
 class Recorder:
     def __init__(self, cfg: config.Config, *, session, raceinfo, spawn=spawn_process,
-                 cut=cutter.cut, half_rate=cutter.half_rate, disk_free=disk_free,
+                 cut=cutter.cut, half_rate=cutter.half_rate,
+                 segment_duration=cutter.segment_duration, disk_free=disk_free,
                  apply_controls=camera.apply_controls, probe_camera=probe_camera,
                  backoff_sleep=asyncio.sleep, ws_url="default", clock=time.monotonic,
                  scan_interval=SCAN_INTERVAL, report_interval=REPORT_INTERVAL,
@@ -212,6 +238,8 @@ class Recorder:
         self.spawn = spawn
         self.cut = cut
         self.half_rate = half_rate
+        self.segment_duration = segment_duration
+        self._durations = {}             # (path, inode, size) -> seconds
         self.disk_free = disk_free
         self.apply_controls = apply_controls
         self.probe_camera = probe_camera
@@ -467,19 +495,17 @@ class Recorder:
                 return
 
     async def _read_progress(self, stream):
-        frame = None
+        block = {}
         while True:
             line = await stream.readline()
             if not line:
                 return
             k, _, v = line.decode(errors="replace").strip().partition("=")
-            if k == "frame":
-                try:
-                    frame = int(v)
-                except ValueError:
-                    pass
-            elif k == "progress" and frame is not None:
-                self.fps_meter.feed(frame, self.clock(), self.fps_threshold())
+            if k == "progress":
+                self.fps_meter.feed(block, self.clock(), self.fps_threshold())
+                block = {}
+            elif k:
+                block[k] = v.strip()
 
     async def _read_stderr(self, stream, tail):
         while True:
@@ -563,7 +589,9 @@ class Recorder:
             self._start_clip(now, self.race_start, _int(parts, 1, self.skipback_ms),
                              self.record_after_ms, self.heat, test=False)
         elif verb == "TEST":
-            self._start_clip(now, None, _int(parts, 1, self.skipback_ms), 0, None, test=True)
+            # The last skipback, plus replay-record-after like a real heat.
+            self._start_clip(now, None, _int(parts, 1, self.skipback_ms),
+                             self.record_after_ms, None, test=True)
 
     def _start_clip(self, replay_at, race_start, skipback_ms, record_after_ms, heat, test):
         if not self.healthy:
@@ -622,9 +650,10 @@ class Recorder:
         if free < LOW_DISK_BYTES:
             log.warning("replay skipped: disk below 2 GiB")
             return
-        segments = self.index.covering(start, end)
-        if not segments:
+        plan = await asyncio.to_thread(self._plan, start, end)
+        if plan is None:
             return self._cut_failed("no segments for the window")
+        segments, offset, length = plan
         name = clip_name(heat, test)
         out = Path(video_dir) / name
         n = 2
@@ -632,7 +661,7 @@ class Recorder:
             out = Path(video_dir) / ("%s_%d.mp4" % (name[:-4], n))
             n += 1
         try:
-            await asyncio.to_thread(self.cut, segments, out)
+            await asyncio.to_thread(self.cut, segments, out, start=offset, duration=length)
         except Exception as e:   # CutError, OSError...
             return self._cut_failed("%s: %s", out.name, e)
         try:
@@ -641,7 +670,53 @@ class Recorder:
             self._cut_failed("60 fps copy of %s: %s", out.name, e)
         self.last_clip = out.name
         await self._announce(out.name, "test" if test else (heat or ""), int(self.settings["fps"]),
-                             int(round((end - start) * 1000)))
+                             int(round(length * 1000)))
+
+    def _duration(self, path) -> float:
+        try:
+            st = os.stat(path)
+        except OSError:
+            return buffer.SEGMENT_SECONDS
+        key = (str(path), st.st_ino, st.st_size)
+        if key not in self._durations:
+            try:
+                self._durations[key] = float(self.segment_duration(path))
+            except Exception as e:
+                log.warning("%s; assuming %s s", e, buffer.SEGMENT_SECONDS)
+                return buffer.SEGMENT_SECONDS
+            if len(self._durations) > 500:
+                self._durations.clear()
+        return self._durations[key]
+
+    def _plan(self, start, end):
+        """(segments, offset, length) for the window, or None.  Blocking.
+
+        The segment holding the window end is found by when its file
+        appeared; from there the clip is measured back in video time (each
+        segment's own length), not by when the earlier files appeared.  File
+        appearance is only accurate to a scan, and on a bursty pipeline files
+        appear in clumps, so counting segments by appearance time gave clips
+        of the wrong length.  The clip is trimmed to length, starting
+        offset seconds into the joined segments."""
+        ordered = self.index.ordered()
+        last = None
+        for i, (_, s) in enumerate(ordered):
+            if s < end:
+                last = i
+        if last is None:
+            return None
+        length = end - start
+        path, s = ordered[last]
+        total = min(max(end - s, 0.0), self._duration(path))
+        chosen = [path]
+        i = last - 1
+        while total < length and i >= 0:
+            total += self._duration(ordered[i][0])
+            chosen.insert(0, ordered[i][0])
+            i -= 1
+        if total <= 0:
+            return None
+        return chosen, max(0.0, total - length), min(length, total)
 
     async def _announce(self, file, heat, fps, duration_ms):
         # Each report marks the replay CONNECTED; without that, DerbyNet drops
