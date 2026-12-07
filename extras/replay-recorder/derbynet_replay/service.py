@@ -40,7 +40,8 @@ SCAN_INTERVAL = 0.25
 REPORT_INTERVAL = 2.0
 EVENT_INTERVAL = 5.0
 LOW_DISK_BYTES = 2 * 1024 ** 3
-LOW_FPS = 110            # at 120 fps; scaled for other modes
+LOW_FPS = 100            # at 120 fps; scaled for other modes.  The ELP's real
+                         # rate is about 110, so 110 would flap.
 LOW_FPS_SECONDS = 10
 PROGRESS_STALE = 3.0     # no ffmpeg progress for this long counts as 0 fps
 FPS_WINDOW = 5.0         # seconds of video the frame rate is measured over
@@ -353,7 +354,14 @@ class Recorder:
         self._restart.set()
 
     def _preview_desired(self) -> bool:
-        """The setup page wants the preview, or did within preview_seconds."""
+        """A USB camera's preview is always on: it is a stream copy of the
+        camera's own JPEGs (no measurable CPU on the venue PC), and toggling it
+        would restart ffmpeg and empty the replay buffer whenever the setup
+        page opens or closes.  A decoded preview (test source, RTSP) costs CPU,
+        so it runs only while the setup page wants it, or did within
+        preview_seconds."""
+        if self.settings["source"].get("kind", "usb") == "usb":
+            return True
         return (self._preview_wanted_at is not None
                 and self.clock() - self._preview_wanted_at < self.preview_seconds)
 

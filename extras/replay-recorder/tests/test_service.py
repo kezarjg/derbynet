@@ -406,6 +406,29 @@ def test_preview_starts_and_stops_with_a_deliberate_restart(tmp_path):
     run(go())
 
 
+def test_usb_preview_is_always_on_and_never_restarts_ffmpeg(tmp_path):
+    """A USB camera's preview is a stream copy, so it runs all the time:
+    opening or closing the setup page must never restart ffmpeg (which would
+    empty the replay buffer)."""
+    async def go():
+        dev = tmp_path / "usb-cam-video-index0"
+        dev.write_text("")
+        env = Env(tmp_path / "env", preview_seconds=0.5,
+                  source={"kind": "usb", "device": str(dev)})
+        task = await started(env)
+        j = " ".join(env.ff.argvs[0])
+        assert str(Path(env.cfg.shm_dir) / "preview.jpg") in j and "-c:v copy" in j
+        await until(lambda: env.session.reports[-1]["preview"] is True, what="preview reported")
+        env.session.preview_wanted = True          # setup page opened
+        await asyncio.sleep(0.5)
+        env.session.preview_wanted = False         # closed
+        await asyncio.sleep(1.5)                   # well past preview_seconds
+        assert len(env.ff.procs) == 1
+        assert env.session.reports[-1]["preview"] is True
+        await stop(env, task)
+    run(go())
+
+
 def test_preview_after_ffmpeg_failure_recovers_with_preview(tmp_path):
     async def go():
         env = Env(tmp_path, preview_seconds=0.5)
@@ -914,3 +937,16 @@ def test_raceinfo_php_test_sends_derbynets_test_replay(tmp_path):
     assert r.returncode == 0, r.stderr
     # No trigger port in this scratch DB, so DerbyNet queued it instead.
     assert raceinfo_rows(tmp_path / "d.sqlite3")["replay_queue"] == "TEST 4000 2 50\n"
+
+
+def test_low_fps_threshold_is_100_at_120(tmp_path):
+    async def go():
+        env = Env(tmp_path)
+        env.rec.healthy = True
+        assert env.rec.fps_threshold() == 100
+        readings = await feed_bursty(env, 105, 30)     # under 110, over 100
+        assert all(not r[1].startswith("low frame rate")
+                   for r in readings if isinstance(r, tuple))
+        env.rec.settings["fps"] = 60
+        assert env.rec.fps_threshold() == 50
+    run(go())

@@ -361,7 +361,9 @@ them. The changes:
   Trouble covers:
   - camera missing
   - ffmpeg restarting
-  - frame rate below about 110 fps
+  - frame rate below about 100 fps (the camera's real frame rate, without
+    ffmpeg's duplicates; the ELP delivers about 110 fps, so a 110 threshold
+    would flap)
   - a failed cut
 - **Failure:** if the camera disappears or ffmpeg dies, the recorder restarts
   it (with backoff), reports trouble, and skips any replay it can't cut. It
@@ -422,7 +424,10 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
     a second ffmpeg output, or the recorder's own frame tap.
   - **RTSP:** it decodes about 5 fps in hardware (VAAPI H.264 decode) to make
     the JPEG.
-  - **Serving it:** the preview runs only while the setup page is open. The
+  - **Serving it:** for USB the preview output is always on (a stream copy
+    with no measurable CPU), because switching it would restart ffmpeg and
+    empty the replay buffer whenever the setup page opens or closes. A decoded
+    preview (RTSP, test source) runs only while the setup page is open: the
     page asks for it, and it stops on its own after about a minute with no
     requests. A small PHP page serves the latest frame, and the setup page
     reloads it. Same machine only, like the rest of the first build.
