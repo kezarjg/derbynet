@@ -104,7 +104,9 @@ ws_trigger = $WS_TRIGGER_PORT:127.0.0.1
 CONF
 echo '{"source": {"kind": "test"}, "encoder": "software"}' > "$T/state/camera.json"
 "$RECORDER/derbynet-replay" --config "$T/derbynet-replay.conf" >"$T/recorder.log" 2>&1 &
-PIDS+=($!)
+RECPID=$!
+PIDS+=($RECPID)
+rstatus() { "$RECORDER/derbynet-replay" --config "$T/derbynet-replay.conf" --status 2>/dev/null | jq -r "$1"; }
 
 for i in $(seq 200); do [ "$(info replay_state)" = 2 ] && break; sleep 0.1; done
 is "$(info replay_state)" 2 "recorder report makes replay_state CONNECTED"
@@ -157,6 +159,25 @@ dur60=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$T/videos/$c
 awk "BEGIN{exit !(${dur60:-0} >= $RACE + 1)}"; check "60 fps copy duration $dur60 >= race time + 1 s" $?
 [ "$(grep -c PLAY_CLIP "$T/received.txt")" = 1 ]; check "exactly one PLAY_CLIP" $?
 is "$(info replay_state)" 2 "replay still CONNECTED after the clip"
+
+# Restart the recorder mid-run (as systemctl restart does) with the preview
+# on, so the new ffmpeg finds the old one's preview.jpg (and segments).
+curl -s -o /dev/null "$BASE/replay-preview.php"      # the setup page asks for the preview
+for i in $(seq 100); do [ "$(rstatus .preview)" = true ] && break; sleep 0.1; done
+is "$(rstatus .preview)" true "preview on before the restart"
+kill "$RECPID"; wait "$RECPID" 2>/dev/null
+[ -s "$SHM/preview.jpg" ]; check "the old preview.jpg is left behind" $?
+rm -f "$SHM/status.json"
+"$RECORDER/derbynet-replay" --config "$T/derbynet-replay.conf" >>"$T/recorder.log" 2>&1 &
+RECPID=$!
+PIDS+=($RECPID)
+for i in $(seq 100); do [ "$(rstatus .state)" = ok ] && [ "$(rstatus .preview)" = true ] && break; sleep 0.1; done
+is "$(rstatus .state)" ok "recorder recovers to ok after a restart"
+is "$(rstatus .preview)" true "preview on again after the restart"
+sleep 2
+is "$(rstatus .state)" ok "still ok (ffmpeg not exiting over the leftover preview)"
+grep -q "already exists" "$T/recorder.log"; [ $? -ne 0 ]; check "ffmpeg never refused to overwrite a file" $?
+sleep 4      # buffer for the test clip below
 
 # The test replay, as derbynet-replay-ctl test sends it (raceinfo.php test).
 # The clip is replay-skipback (4 s) + replay-record-after (1 s) + the 0.25 s

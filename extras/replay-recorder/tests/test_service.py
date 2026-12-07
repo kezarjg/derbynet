@@ -1150,3 +1150,49 @@ def test_fps_with_a_decoded_preview_first(tmp_path):
     argv = pipeline.ffmpeg_args(s, seg, preview_dir=tmp_path)
     fps = asyncio.run(run_progress(argv, 4.0)(tmp_path / "env"))
     assert fps is not None and abs(fps - 120) < 6, fps
+
+
+@needs_ffmpeg
+def test_real_ffmpeg_starts_twice_over_a_leftover_preview(tmp_path):
+    """ffmpeg's image2 output refuses to overwrite preview.jpg without -y (and
+    it runs with -nostdin, so it exits).  A preview.jpg left by an earlier
+    process must not stop either start."""
+    async def go():
+        env = Env(tmp_path)
+        settings = {"source": {"kind": "test"}, "encoder": "software",
+                    "width": 320, "height": 180}
+        (Path(env.cfg.state_dir) / "camera.json").write_text(json.dumps(settings))
+        shm = Path(env.cfg.shm_dir)
+        shm.mkdir(parents=True, exist_ok=True)
+        (shm / "preview.jpg").write_bytes(b"stale")
+        gate = Gate(auto=True)
+        rec = service.Recorder(
+            env.cfg, session=env.session, raceinfo=env.raceinfo,
+            disk_free=lambda p: 100 * GiB, apply_controls=lambda d, s: True,
+            probe_camera=lambda s: ([], [], {}), backoff_sleep=gate.sleep, ws_url=None,
+            scan_interval=0.05, report_interval=0.1, event_interval=0.1)
+        rec._preview_wanted_at = rec.clock()       # the setup page is open
+        rec.preview_seconds = 3600
+        env.rec = rec
+        rec_argv = []
+        real_spawn = rec.spawn
+
+        async def spawn(argv):
+            rec_argv[:] = [argv]
+            return await real_spawn(argv)
+        rec.spawn = spawn
+        task = await started(env)
+        first = rec.proc
+        first_argv = rec_argv[0]
+        assert rec.preview_active
+        await until(lambda: (shm / "preview.jpg").read_bytes()[:2] == b"\xff\xd8",
+                    what="preview written")
+        rec.request_restart()                       # e.g. a mode change
+        await until(lambda: rec.proc is not first and rec.healthy, timeout=10,
+                    what="second start recording")
+        await asyncio.sleep(1.0)
+        assert rec.healthy and rec.proc.returncode is None
+        assert gate.delays == []                    # no failed start
+        assert all(a[:3] == ["ffmpeg", "-nostdin", "-y"] for a in [first_argv, rec_argv[0]])
+        await stop(env, task)
+    run(go())

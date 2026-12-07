@@ -439,11 +439,18 @@ class Recorder:
         self.index = buffer.SegmentIndex(self.seg_dir, settings["buffer_seconds"])
         os.makedirs(self.seg_dir, exist_ok=True)
         await asyncio.to_thread(self.index.reset)
+        try:   # a preview from an earlier ffmpeg (-y below overwrites it anyway)
+            os.unlink(os.path.join(self.cfg.shm_dir, "preview.jpg"))
+        except OSError:
+            pass
         if usb:  # every camera open: 60 Hz, manual exposure, gain, white balance
             if not await asyncio.to_thread(self.apply_controls, src["device"], settings):
                 log.warning("could not set camera controls on %s", src["device"])
         self.preview_active = self._preview_desired()
-        argv = (["ffmpeg", "-nostdin", "-progress", "pipe:1", "-nostats"]
+        # -y: with -nostdin, ffmpeg exits rather than overwrite an existing
+        # output file, and image2 -update 1 needs to overwrite preview.jpg.
+        # (The segment muxer and its list overwrite their files regardless.)
+        argv = (["ffmpeg", "-nostdin", "-y", "-progress", "pipe:1", "-nostats"]
                 + pipeline.ffmpeg_args(settings, self.seg_dir,
                                        preview_dir=self.cfg.shm_dir if self.preview_active else None))
         try:
