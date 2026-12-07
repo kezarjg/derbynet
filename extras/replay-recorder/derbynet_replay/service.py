@@ -98,14 +98,12 @@ class FpsMeter:
       (seen with VAAPI on the venue PC), so the rate is frames per second of
       out_time over the last FPS_WINDOW seconds of video.
     - Which output the numbers describe: ffmpeg's -progress frame=,
-      dup_frames= and drop_frames= are those of the FIRST output, which is
-      the preview when it is on (pipeline.ffmpeg_args puts it before the
-      segment output).  For USB that is a stream copy of the camera's JPEGs,
-      so frame= is the camera's frames.  For a decoded preview (test source,
-      RTSP) at 5 fps, frame= counts 5 a second and drop_frames= the frames
-      the rate conversion dropped, so frame - dup + drop is still the input
-      rate.  With no preview it is the segment output (120 CFR: duplicates).
-      Both cases are checked against real ffmpeg in the tests.
+      dup_frames= and drop_frames= are those of the FIRST output, so
+      pipeline.ffmpeg_args always puts the recording (segment) output first
+      and the preview, when on, second.  The recording runs at the mode's
+      constant rate, duplicating frames when the camera delivers fewer, hence
+      frame - dup + drop.  Checked against real ffmpeg with each kind of
+      preview present.
     - Arrival time only tells whether ffmpeg is still making progress: no
       advance of out_time for PROGRESS_STALE seconds counts as 0 fps (ffmpeg
       7+ keeps printing -progress blocks when no frames come in)."""

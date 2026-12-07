@@ -17,50 +17,55 @@ def segment_list_args(seg_dir, buffer_seconds) -> list:
             "-segment_list_size", str(int(buffer_seconds) + LIST_EXTRA)]
 
 
+PREVIEW_FPS = 5
+
+
 def preview_args(settings: dict, shm_dir) -> list:
-    """A second ffmpeg output: the latest frame as <shm_dir>/preview.jpg, for the
-    camera setup page.  USB cameras already deliver JPEG packets, so they are
-    stream-copied (no CPU, no frame dropping, hence no -r).  The test source
-    and RTSP have no JPEG packets: decode and encode 5 fps instead.  Written
-    atomically, so the page never reads half a JPEG."""
+    """The second ffmpeg output: the latest frame as <shm_dir>/preview.jpg, for
+    the camera setup page, about PREVIEW_FPS a second.  USB cameras already
+    deliver JPEG packets, so it is a stream copy of every Nth one (the noise
+    bitstream filter drops the rest; no decoding, so no -r): writing every
+    camera frame throttled the whole pipeline on the venue PC.  The test
+    source and RTSP have no JPEG packets: decode and encode 5 fps instead.
+    Written atomically, so the page never reads half a JPEG."""
     out = "%s/preview.jpg" % str(shm_dir).rstrip("/")
     tail = ["-f", "image2", "-update", "1", "-atomic_writing", "1", out]
     if settings["source"].get("kind", "usb") == "usb":
-        return ["-map", "0:v", "-c:v", "copy"] + tail
-    return ["-map", "0:v", "-r", "5", "-c:v", "mjpeg", "-q:v", "5"] + tail
+        n = max(1, int(round(int(settings["fps"]) / float(PREVIEW_FPS))))
+        return ["-map", "0:v", "-c:v", "copy", "-bsf:v", "noise=drop=mod(n\\,%d)" % n] + tail
+    return ["-map", "0:v", "-r", str(PREVIEW_FPS), "-c:v", "mjpeg", "-q:v", "5"] + tail
 
 
 def ffmpeg_args(settings: dict, seg_dir, duration=None, preview_dir=None) -> list:
     """Arguments (without the leading 'ffmpeg') for the capture+encode process.
 
-    duration, if given, stops after that many seconds of a "test" source
-    (otherwise the test source is paced in real time with -re).  preview_dir,
-    if given, adds the preview output (right after the input, before the
-    segment output's own options)."""
+    duration, if given, stops a "test" source after that many seconds
+    (otherwise it is paced in real time with -re).  preview_dir, if given,
+    adds the preview output AFTER the segment output: ffmpeg's -progress
+    numbers (frame, dup_frames, drop_frames) describe the first output, and
+    they must describe the recording."""
     src = settings["source"]
     kind = src.get("kind", "usb")
     enc = settings.get("encoder", "vaapi")
     w, h, fps = int(settings["width"]), int(settings["height"]), int(settings["fps"])
     a = ["-hide_banner", "-loglevel", "warning"]
-    preview = preview_args(settings, preview_dir) if preview_dir else []
 
     if kind == "rtsp":
         a += ["-rtsp_transport", "tcp", "-i", src["url"]]
-        a += preview + ["-an", "-c:v", "copy"]
+        a += ["-map", "0:v", "-an", "-c:v", "copy"]
     else:
         if kind == "test":
             if duration is None:
                 a += ["-re"]
-            a += ["-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=%d" % (w, h, fps)]
-            a += preview
-            if duration is not None:
+            else:   # an input option, so it ends every output
                 a += ["-t", str(duration)]
+            a += ["-f", "lavfi", "-i", "testsrc2=size=%dx%d:rate=%d" % (w, h, fps)]
         else:
             if enc == "vaapi":
                 a += ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]
             a += ["-f", "v4l2", "-input_format", "mjpeg", "-video_size", "%dx%d" % (w, h),
                   "-framerate", str(fps), "-i", src["device"]]
-            a += preview
+        a += ["-map", "0:v"]
         if enc == "vaapi":
             if kind == "test":  # no hardware frames from lavfi
                 a += ["-vaapi_device", "/dev/dri/renderD128",
@@ -73,6 +78,9 @@ def ffmpeg_args(settings: dict, seg_dir, duration=None, preview_dir=None) -> lis
             a += ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "1",
                   "-x264-params", X264_PARAMS, "-g", "30", "-pix_fmt", "yuv420p"]
         a += ["-an"]
-    return (a + SEGMENT_TAIL
-            + segment_list_args(seg_dir, settings.get("buffer_seconds", 30))
-            + ["%s/seg%%06d.ts" % str(seg_dir).rstrip("/")])
+    a += (SEGMENT_TAIL
+          + segment_list_args(seg_dir, settings.get("buffer_seconds", 30))
+          + ["%s/seg%%06d.ts" % str(seg_dir).rstrip("/")])
+    if preview_dir:
+        a += preview_args(settings, preview_dir)
+    return a

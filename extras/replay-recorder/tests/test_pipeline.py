@@ -62,11 +62,16 @@ def test_config_missing_file_gives_defaults(tmp_path):
     assert c.timer_user == "Timer"
 
 
-def test_preview_args_usb_stream_copies_atomically():
+def test_preview_args_usb_stream_copies_every_nth_frame_atomically():
     a = pipeline.preview_args(settings(), "/shm")
-    assert a == ["-map", "0:v", "-c:v", "copy", "-f", "image2", "-update", "1",
-                 "-atomic_writing", "1", "/shm/preview.jpg"]
+    assert a == ["-map", "0:v", "-c:v", "copy", "-bsf:v", "noise=drop=mod(n\\,24)",
+                 "-f", "image2", "-update", "1", "-atomic_writing", "1", "/shm/preview.jpg"]
     assert "-r" not in a
+    # about 5 a second, whatever the mode; at least every frame
+    for fps, n in ((60, 12), (30, 6), (25, 5), (5, 1), (3, 1)):
+        s = settings()
+        s["fps"] = fps
+        assert pipeline.preview_args(s, "/shm")[5] == "noise=drop=mod(n\\,%d)" % n
 
 
 def test_preview_args_test_and_rtsp_decode_at_5_fps():
@@ -79,13 +84,16 @@ def test_preview_args_test_and_rtsp_decode_at_5_fps():
     assert pipeline.preview_args(s, "/shm") == want
 
 
-def test_ffmpeg_args_with_preview_keeps_segment_output_last():
-    base = pipeline.ffmpeg_args(settings(), "/s")
-    a = pipeline.ffmpeg_args(settings(), "/s", preview_dir="/shm")
-    assert a[-1] == "/s/seg%06d.ts"
-    j = joined(a)
-    assert j.count("/shm/preview.jpg") == 1
-    # the preview output sits between the input and the segment output's options
-    assert j.index(DEV) < j.index("/shm/preview.jpg") < j.index("h264_vaapi")
-    assert [x for x in a if x != "/shm/preview.jpg"].count("-atomic_writing") == 1
-    assert pipeline.ffmpeg_args(settings(), "/s", preview_dir=None) == base
+def test_ffmpeg_args_put_the_recording_first_and_the_preview_last():
+    """-progress describes the first output, so it must be the recording."""
+    for source in ({"kind": "usb", "device": DEV}, {"kind": "test"},
+                   {"kind": "rtsp", "url": "rtsp://cam/s"}):
+        s = settings()
+        s["source"] = source
+        base = pipeline.ffmpeg_args(s, "/s")
+        a = pipeline.ffmpeg_args(s, "/s", preview_dir="/shm")
+        assert base[-1] == "/s/seg%06d.ts"
+        assert a[:len(base)] == base                  # the recording, unchanged, first
+        assert a[len(base):] == pipeline.preview_args(s, "/shm")
+        assert a[-1] == "/shm/preview.jpg"
+        assert pipeline.ffmpeg_args(s, "/s", preview_dir=None) == base

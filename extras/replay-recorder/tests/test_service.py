@@ -96,7 +96,7 @@ class FakeFfmpeg:
         self.term_delay = 0
 
     async def spawn(self, argv):
-        pattern = argv[-1]
+        pattern = next(a for a in argv if a.endswith("seg%06d.ts"))   # not argv[-1]: the preview may follow
         self.files_at_spawn.append(sorted(os.listdir(os.path.dirname(pattern))))
         mode = self.modes.pop(0) if self.modes else "run"
         p = FakeProc(pattern, mode, self.term_delay)
@@ -402,7 +402,11 @@ def test_preview_starts_and_stops_with_a_deliberate_restart(tmp_path):
         await until(lambda: len(env.ff.procs) == 2 and env.rec.healthy, what="preview start")
         j = " ".join(env.ff.argvs[-1])
         assert str(Path(env.cfg.shm_dir) / "preview.jpg") in j and "-atomic_writing 1" in j
-        assert env.ff.argvs[-1][-1].endswith("/seg%06d.ts")
+        # the recording output first, the preview after it
+        assert env.ff.argvs[-1][-1].endswith("/preview.jpg")
+        assert env.ff.argvs[-1].index(next(a for a in env.ff.argvs[-1]
+                                           if a.endswith("/seg%06d.ts"))) < \
+            env.ff.argvs[-1].index("image2")
         await until(lambda: env.session.reports[-1]["preview"] is True, what="preview reported")
         # Kept wanted: stays on, no further restarts.
         await asyncio.sleep(1.0)
@@ -1110,10 +1114,10 @@ def run_progress(argv, seconds):
 
 
 @needs_ffmpeg
-def test_fps_with_a_usb_like_copied_preview_first(tmp_path):
-    """With the preview output on, -progress describes the preview (the first
-    output).  For USB it is a stream copy of the camera's JPEGs, so frame= is
-    the camera's frames.  An MJPEG file read at its own rate stands in for the
+def test_fps_with_a_usb_like_copied_preview_second(tmp_path):
+    """-progress describes the first output, the recording; the thinned USB
+    preview (a copy of every 24th JPEG) comes second and must not change the
+    measured rate.  An MJPEG file read at its own rate stands in for the
     camera."""
     import subprocess
     from derbynet_replay import camera, pipeline
@@ -1130,17 +1134,17 @@ def test_fps_with_a_usb_like_copied_preview_first(tmp_path):
     i = argv.index("v4l2")              # -f v4l2 ... -framerate 120 -i dev  ->  -re -i dev
     j = argv.index("-i")
     argv = argv[:i - 1] + ["-re"] + argv[j:]
-    assert argv[argv.index("-i") + 2:argv.index("-i") + 6] == ["-map", "0:v", "-c:v", "copy"]
+    assert argv[-13:-7] == ["-map", "0:v", "-c:v", "copy", "-bsf:v",
+                            "noise=drop=mod(n\\,24)"]          # the preview, last
     fps = asyncio.run(run_progress(argv, 4.0)(tmp_path / "env"))
     assert fps is not None and abs(fps - 120) < 6, fps
     assert (tmp_path / "preview.jpg").exists()
 
 
 @needs_ffmpeg
-def test_fps_with_a_decoded_preview_first(tmp_path):
-    """The test source's preview is decoded at 5 fps: frame= counts 5 a
-    second, and drop_frames the rest, so frame - dup + drop is still the
-    source's 120."""
+def test_fps_with_a_decoded_preview_second(tmp_path):
+    """The test source's 5 fps decoded preview comes second; the rate is the
+    recording's, 120."""
     from derbynet_replay import camera, pipeline
     s = camera.default_settings()
     s.update(encoder="software", width=320, height=180)
@@ -1196,3 +1200,59 @@ def test_real_ffmpeg_starts_twice_over_a_leftover_preview(tmp_path):
         assert all(a[:3] == ["ffmpeg", "-nostdin", "-y"] for a in [first_argv, rec_argv[0]])
         await stop(env, task)
     run(go())
+
+
+def _keeps_up(argv, seg, seconds=6.0):
+    """Runs ffmpeg for `seconds` of wall time; returns (wall, video end from
+    segments.csv)."""
+    import subprocess
+    t0 = time.monotonic()
+    p = subprocess.Popen(["ffmpeg", "-nostdin", "-y"] + argv, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(seconds)
+        wall = time.monotonic() - t0
+        lines = (seg / "segments.csv").read_text().splitlines()
+    finally:
+        p.terminate()
+        p.wait()
+    return wall, float(lines[-1].split(",")[2])
+
+
+@needs_ffmpeg
+def test_pipeline_with_preview_keeps_up_with_real_time(tmp_path):
+    """The venue PC fell to ~0.45x real time when the preview wrote every
+    camera frame.  With the preview present the recording must keep up:
+    segments.csv's last end >= wall - 2.5 s."""
+    from derbynet_replay import camera, pipeline
+    s = camera.default_settings()
+    s.update(encoder="software")            # 1280x720 at 120, as on race day
+    s["source"] = {"kind": "test"}
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    argv = pipeline.ffmpeg_args(s, seg, preview_dir=tmp_path)
+    assert argv[-1].endswith("preview.jpg")
+    wall, video = _keeps_up(argv, seg)
+    assert video >= wall - 2.5, (wall, video)
+    assert (tmp_path / "preview.jpg").exists()
+
+
+@needs_ffmpeg
+def test_usb_like_pipeline_with_thinned_preview_keeps_up(tmp_path):
+    import subprocess
+    from derbynet_replay import camera, pipeline
+    cam = tmp_path / "cam.mkv"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
+                    "testsrc2=size=640x360:rate=120", "-t", "10", "-c:v", "mjpeg",
+                    "-q:v", "5", str(cam)], check=True)
+    s = camera.default_settings()
+    s.update(encoder="software", width=640, height=360)
+    s["source"] = {"kind": "usb", "device": str(cam)}
+    seg = tmp_path / "seg"
+    seg.mkdir()
+    argv = pipeline.ffmpeg_args(s, seg, preview_dir=tmp_path)
+    i = argv.index("v4l2")
+    argv = argv[:i - 1] + ["-re"] + argv[argv.index("-i"):]
+    wall, video = _keeps_up(argv, seg)
+    assert video >= wall - 2.5, (wall, video)
+    assert (tmp_path / "preview.jpg").exists()

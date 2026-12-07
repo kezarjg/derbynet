@@ -420,9 +420,12 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
 - **The preview comes from the recorder.** Only one program can open a USB
   camera, so the page can't open it itself.
   - **USB:** the recorder already gets JPEG frames from the camera. A second
-    ffmpeg output stream-copies every camera frame to a tmpfs file
-    (`preview.jpg`, written atomically, so the page never reads half a JPEG),
-    with no extra encoding.
+    ffmpeg output, after the recording output, stream-copies about 5 fps to a
+    tmpfs file: every Nth camera JPEG (N = fps/5, 24 at 120 fps, the rest
+    dropped by the `noise` bitstream filter), written atomically
+    (`preview.jpg`, so the page never reads half a JPEG), with no extra
+    encoding. Writing every camera frame throttled the whole pipeline on the
+    venue PC to about half real time.
   - **RTSP (and the test source):** it decodes and encodes a JPEG at 5 fps
     (for RTSP, VAAPI H.264 decode).
   - **Serving it:** for USB the preview output is always on (a stream copy
