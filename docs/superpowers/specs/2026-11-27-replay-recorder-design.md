@@ -327,11 +327,19 @@ them. The changes:
      keyframe at or before the start.
   5. Write a normal-speed MP4 with `+faststart` to `video-directory`. It's
      ready about 1 s after the cut.
-  6. **Write a 60 fps copy** next to it (`<name>_60fps.mp4`) by dropping every
-     other frame without re-encoding:
-     `ffmpeg -i <clip> -c copy -bsf:v "noise=drop=mod(round((pts-startpts)*tb*120)\,2)" -video_track_timescale 120 -movflags +faststart <copy>`.
-     It took 0.36 s for a 10 s clip on the venue PC, and every kept frame
-     decoded identical to the full clip. The displays play this copy at 0.5x
+  6. **Write a 60 fps copy** next to it (`<name>_60fps.mp4`) by dropping the
+     B-frames without re-encoding:
+     `ffmpeg -i <clip> -map 0:v -c copy -bsf:v filter_units=discard=nonref -movflags +faststart <copy>`.
+     With `-bf 1` these are every other frame, except that each closed
+     30-frame GOP ends on a P, so 16 of 30 are kept (~59 fps from the ELP's
+     ~110). The drop goes by frame type, not by time, because the recording
+     keeps the camera's own uneven frame times (`-fps_mode passthrough`; a
+     constant-rate output padded with duplicates and kept only ~33 real fps).
+     The first version dropped by timestamp parity on a 120 fps grid, which
+     only worked with the padded constant rate. The timestamp-parity version
+     took 0.36 s for a 10 s clip on the venue PC. On 2026-12-09, real
+     h264_vaapi segments on the venue PC (ffmpeg 7.1.6) lost exactly their 168
+     B-frames, and all 192 kept frames decoded identical to the full clip. The displays play this copy at 0.5x
      (see "Displays"). Both are announced together.
 
   All times are on the recorder's own clock, measured from when each command

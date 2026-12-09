@@ -79,10 +79,13 @@ approved 2026-12-05, on `feature/venue-mirror`). Read it alongside this plan.
   the event's `video-directory`, named `<heat name>_<YYYYmmdd-HHMMSS>.mp4`
   (heat name from `START`, else `heat`).
 - **60 fps copy:** next to each clip, `<same name>_60fps.mp4`, made by stream
-  copy with `-bsf:v "noise=drop=mod(round((pts-startpts)*tb*120)\,2)" -video_track_timescale 120 -movflags +faststart`.
-  - Parity is measured from `startpts` (the first packet, the clip's opening
-    keyframe), so a clip whose timestamps don't start at 0 never drops its
-    keyframes. Checked on ffmpeg 7.1 (venue) and 8.1 (devbox), 2026-12-06.
+  copy with `-map 0:v -bsf:v filter_units=discard=nonref -movflags +faststart`
+  (drops the B-frames).
+  - Changed 2026-12-09. The first version dropped by timestamp parity
+    (`noise=drop=mod(round((pts-startpts)*tb*120)\,2)`), which needs a constant
+    120 fps. The recording now keeps the camera's own frame times
+    (`-fps_mode passthrough`), so the copy drops by frame type. See the spec,
+    Recorder service, step 6.
   The server sends the 120 fps clip when `replay-rate` ≤ 25 and the copy
   otherwise (onn sticks show at most ~30 fps; spec, "Still to verify").
 - **Commands:**

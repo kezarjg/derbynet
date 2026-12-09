@@ -7,9 +7,10 @@ from pathlib import Path
 
 PRE_ROLL = 0.5  # seconds before RACE_STARTS
 
-# Drop every other frame, parity measured from the first packet.  The backslash
-# before the comma is part of the filter string.
-HALF_RATE_BSF = r"noise=drop=mod(round((pts-startpts)*tb*120)\,2)"
+# Drop the frames no other frame refers to: with -bf 1, the B-frames, every
+# other frame.  Picks by frame type, not time, because the camera's frame
+# times are uneven (~110 of 120 fps arrive, recorded with passthrough timing).
+HALF_RATE_BSF = "filter_units=discard=nonref"
 
 
 class CutError(Exception):
@@ -92,12 +93,13 @@ def cut(segments, out, start=0.0, duration=None) -> None:
 
 
 def half_rate(clip) -> Path:
-    """Write <stem>_60fps.mp4 next to clip, dropping every other frame."""
+    """Write <stem>_60fps.mp4 next to clip, dropping the B-frames (every
+    other frame), by stream copy: the kept frames are bit-exact, with their
+    own times."""
     clip = Path(clip)
     out = clip.with_name(clip.stem + "_60fps.mp4")
     _run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(clip),
-          "-c", "copy", "-bsf:v", HALF_RATE_BSF, "-video_track_timescale", "120",
-          "-movflags", "+faststart", str(out)])
+          "-map", "0:v", "-c", "copy", "-bsf:v", HALF_RATE_BSF, "-movflags", "+faststart", str(out)])
     if not out.exists() or out.stat().st_size == 0:
         raise CutError("half_rate produced no output")
     return out

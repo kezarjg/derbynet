@@ -89,22 +89,60 @@ def test_cut_failure(tmp_path):
         cutter.cut([], tmp_path / "o.mp4")
 
 
-def framemd5(path):
-    out = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
-                          "-f", "framemd5", "-"], capture_output=True, text=True, check=True).stdout
-    return [l.split(",")[-1].strip() for l in out.splitlines() if l and not l.startswith("#")]
-
-
 @needs_ffmpeg
 def test_half_rate(segs, tmp_path):
     full = tmp_path / "full.mp4"
     cutter.cut(segs[:2], full)
     half = cutter.half_rate(full)
     assert half.name == "full_60fps.mp4"
-    a, b = framemd5(full), framemd5(half)
-    assert len(a) == 240 and len(b) == 120
-    for i, m in enumerate(b):
-        assert m == a[2 * i], i
+    a = frames_with_types(full)
+    b = [m for m, _ in frames_with_types(half)]
+    assert b == [m for m, t in a if t != "B"]
+    # Each 30-frame GOP keeps its I, the 14 Ps between Bs, and its last P
+    # (a closed GOP can't end on a B): 16 of 30.
+    assert len(a) == 240 and len(b) == 8 * 16
+
+
+def make_vfr_segments(d, n):
+    """Like make_segments, but every 9th frame is missing (~107 fps), as the
+    ELP delivers ~110 of 120: real frame times, no constant rate."""
+    s = camera.default_settings()
+    s.update(encoder="software", width=320, height=180)
+    s["source"] = {"kind": "test"}
+    args = pipeline.ffmpeg_args(s, str(d), duration=n)
+    i = args.index("lavfi") + 2
+    args[i] += r",select=mod(n\,9)"
+    subprocess.run(["ffmpeg", "-y"] + args, check=True, capture_output=True)
+    return sorted(Path(d).glob("seg*.ts"))
+
+
+def frames_with_types(path):
+    """[(md5, pict_type)] in display order, each real frame once."""
+    md5 = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0",
+                          "-fps_mode", "passthrough", "-f", "framemd5", "-"],
+                         capture_output=True, text=True, check=True).stdout
+    md5 = [l.split(",")[-1].strip() for l in md5.splitlines() if l and not l.startswith("#")]
+    types = ffprobe(path, "-select_streams", "v", "-show_entries", "frame=pict_type",
+                    "-of", "csv=p=0").split()
+    assert len(md5) == len(types)
+    return list(zip(md5, types))
+
+
+@needs_ffmpeg
+def test_half_rate_of_a_camera_like_clip_drops_exactly_the_b_frames(tmp_path):
+    """The copy is made for the camera's uneven frame times: it keeps every
+    I and P frame, bit-exact, and drops the B-frames (-bf 1: every other)."""
+    d = tmp_path / "segs"
+    d.mkdir()
+    full = tmp_path / "full.mp4"
+    cutter.cut(make_vfr_segments(d, 3), full, start=0.6, duration=1.9)
+    half = cutter.half_rate(full)
+    a = frames_with_types(full)
+    b = [m for m, _ in frames_with_types(half)]
+    assert b == [m for m, t in a if t != "B"]
+    assert 0.45 * len(a) <= len(b) <= 0.55 * len(a), (len(a), len(b))
+    dur = lambda p: float(ffprobe(p, "-show_entries", "format=duration", "-of", "csv=p=0"))
+    assert abs(dur(half) - dur(full)) < 0.05
 
 
 @needs_ffmpeg
