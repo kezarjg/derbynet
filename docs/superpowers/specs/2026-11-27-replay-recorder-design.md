@@ -619,6 +619,25 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
   copy (Recorder service, step 6) over replaying only at 0.25x. A native
   player in the planned kiosk app may do better; test it when the app exists.
   Only one stick was tested, with still and synthetic footage.
+- **Done 2026-12-09: passthrough recording and the B-frame copy on the venue
+  PC** (derbynet-replay 11.0-1943+kezar.9ee1702, the camera plugged in since
+  12-06). The buffer kept every camera frame: 119 of 119 frame gaps in a
+  segment were 8.3 ms, and the recorder reported 119.8 fps (the 12-06
+  constant-rate recording kept ~33). ffmpeg used ~42 % of one core. A `TEST`
+  clip of 5.38 s had 625 frames. Its copy had 333 frames (~62 fps), exactly
+  the clip minus its 292 B-frames, in order and bit-identical. It was
+  announced about 1 s after the `TEST`. Played on kiosk #1 the same way as on 12-06:
+
+  | Clip | Speed | Shown fps | Dropped |
+  |---|---|---|---|
+  | **60 fps copy (B-frames dropped)** | **50 %** | **30.2–30.7** | **~2 %** |
+  | full clip | 25 % | 27–29.5 | ~5 % |
+  | full clip | 50 % | 34–36 | ~39 % |
+
+  The copy still plays at the stick's ~30 fps. The few drops are probably
+  the one place per GOP where two kept frames are 8 ms apart (the GOP's last
+  P). The full clip at 25 % now drops ~5 %, against 0 % for the 12-06
+  constant-rate clip.
 - Exposure and light: the shortest exposure that gives a usable picture under
   the LED panel at the finish line, and whether cars look sharp at that
   exposure.
