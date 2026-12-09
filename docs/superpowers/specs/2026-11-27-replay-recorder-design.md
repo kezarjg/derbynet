@@ -638,6 +638,32 @@ Replay camera                                   ● Recording  120.0 fps  disk 1
   the one place per GOP where two kept frames are 8 ms apart (the GOP's last
   P). The full clip at 25 % now drops ~5 %, against 0 % for the 12-06
   constant-rate clip.
+- **Done 2026-12-09: where the remaining frames are lost.** A 70 s recorder
+  run kept ~116 fps. On its timeline, 17 ms gaps (a missing slot) mix with
+  0 ms gaps (two frames in one slot). The pairs come from frame times being
+  rounded to a 1/120 s grid, so the camera's ±4 ms jitter pushes frames into
+  neighbouring slots. Only the net shortfall (~3 %) is real loss. Variants
+  ran on the venue PC for 20 s each, with the recorder off and the buffer in
+  /dev/shm. Real fps comes from `-progress`; with passthrough there are no
+  duplicates:
+
+  | Variant | Real fps |
+  |---|---|
+  | raw MJPEG copy (no decode or encode) | 120.3 |
+  | VAAPI decode + `scale_vaapi`, no encode | 120.2 |
+  | recorder pipeline, preview output off | 118.3–118.7 |
+  | **recorder pipeline as shipped (with preview copy)** | **115.5–117.3** |
+  | as shipped, `-thread_queue_size 4096` | 117.1–117.8 |
+
+  The camera, USB and JPEG decode lose nothing. Encoding costs ~1.5 fps,
+  with ~26 % iowait (likely GPU waits). The always-on preview copy costs
+  ~1.5 fps more. A bigger input queue doesn't help. The recorder's Python
+  only supervises ffmpeg (~1 % CPU); all per-frame work is in ffmpeg and
+  VAAPI, so rewriting the recorder in another language wouldn't change
+  this. Accepted as is: ~117 fps, one frame in ~40 missing (8 ms each),
+  well above the 100 fps trouble threshold. If more is ever needed, making
+  the USB preview on-demand (like the test and RTSP sources) wins back
+  ~1.5 fps, at the cost of an ffmpeg restart when the setup page opens.
 - Exposure and light: the shortest exposure that gives a usable picture under
   the LED panel at the finish line, and whether cars look sharp at that
   exposure.
