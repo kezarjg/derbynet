@@ -72,7 +72,8 @@ Run it with `sudo`.
 | `still FILE` | Saves one camera frame as a JPEG. The camera can only be opened by one process and the recorder holds it, so this takes a frame from the end of the newest complete segment in the recorder's buffer (`/dev/shm/derbynet-replay/segments`); if there are none, it copies the setup page's `preview.jpg`. It fails if the recorder isn't running. |
 | `test` | Sends DerbyNet's test replay (the `TEST` command the camera setup page's "Test replay" button sends) by calling DerbyNet's PHP directly through `raceinfo.php test`, as the recorder's user, so no login is needed. It fails if DerbyNet dropped the command because no replay is connected (the recorder isn't running or reporting), or only queued it for polling replay pages because it couldn't send it over the WebSocket (`derbynet-replay-ws` down, or `_ws_trigger_port` unset). The recorder cuts the last `replay-skipback` plus `replay-record-after`. |
 
-`derbynet-replay --status` prints the last report as JSON; the same report is
+`sudo derbynet-replay --status` prints the last report as JSON (the file is
+owner-only, since an RTSP camera's url can hold a password); the same report is
 on the camera setup page (`replay-setup.php`).
 
 ## Build and publish

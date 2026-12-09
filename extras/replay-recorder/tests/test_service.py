@@ -1256,3 +1256,20 @@ def test_usb_like_pipeline_with_thinned_preview_keeps_up(tmp_path):
     wall, video = _keeps_up(argv, seg)
     assert video >= wall - 2.5, (wall, video)
     assert (tmp_path / "preview.jpg").exists()
+
+
+def test_status_file_is_owner_only(tmp_path):
+    """The report carries the camera settings, and an RTSP url can hold a
+    user and password.  Only root (derbynet-replay --status under sudo) and
+    the recorder read the file, so nobody else may, whatever the umask."""
+    env = Env(tmp_path, source={"kind": "rtsp", "url": "rtsp://u:secret@cam/s"})
+    os.makedirs(env.cfg.shm_dir)
+    old = os.umask(0o022)
+    try:
+        env.rec._write_status({"settings": env.saved})
+        env.rec._write_status({"settings": env.saved})     # replaces an existing file
+    finally:
+        os.umask(old)
+    st = os.stat(env.rec.status_path)
+    assert st.st_mode & 0o777 == 0o600, oct(st.st_mode)
+    assert json.loads(env.rec.status_path.read_text())["settings"]["source"]["url"].endswith("@cam/s")
