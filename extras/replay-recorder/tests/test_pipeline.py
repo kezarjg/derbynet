@@ -46,6 +46,18 @@ def test_test_source():
     assert "v4l2" not in j
 
 
+def test_recording_keeps_the_cameras_own_frame_times():
+    """A constant-rate output pads with duplicates: at 120 fps it kept only
+    ~33 real camera frames a second on the venue PC.  Passthrough keeps every
+    real frame (~108-110 fps) with its own timestamp."""
+    for enc in ("vaapi", "software"):
+        for source in ({"kind": "usb", "device": DEV}, {"kind": "test"}):
+            s = settings(encoder=enc)
+            s["source"] = source
+            j = joined(pipeline.ffmpeg_args(s, "/s"))
+            assert "-fps_mode:v passthrough -f segment" in j, (enc, source)
+
+
 def test_config_load(tmp_path):
     p = tmp_path / "c.conf"
     p.write_text("[replay]\nserver_url = http://x/derbynet\ntimer_password = pw\n")

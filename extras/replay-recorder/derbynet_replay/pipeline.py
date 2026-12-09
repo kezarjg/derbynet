@@ -77,7 +77,10 @@ def ffmpeg_args(settings: dict, seg_dir, duration=None, preview_dir=None) -> lis
         else:
             a += ["-c:v", "libx264", "-preset", "ultrafast", "-bf", "1",
                   "-x264-params", X264_PARAMS, "-g", "30", "-pix_fmt", "yuv420p"]
-        a += ["-an"]
+        # Keep each real camera frame with its own time.  The default (CFR for
+        # mpegts) pads with duplicates and kept only ~33 real fps of the ELP's
+        # ~110 on the venue PC.
+        a += ["-an", "-fps_mode:v", "passthrough"]
     a += (SEGMENT_TAIL
           + segment_list_args(seg_dir, settings.get("buffer_seconds", 30))
           + ["%s/seg%%06d.ts" % str(seg_dir).rstrip("/")])
